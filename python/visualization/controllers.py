@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import abc
+import math
 import sys
 from pathlib import Path
 
@@ -23,7 +24,18 @@ from mpc.controller import TORQUE_LIMIT as MPC_TORQUE_LIMIT
 from mpc.controller import make_controller
 from target_sequence import TargetSequence
 
-TARGET_LIMIT = params.PID_TARGET_LIMIT
+
+def target_bounds() -> list[tuple[float, float]]:
+    """各轴目标位置的限幅：大 yaw 取 ±π，其余三轴取硬限位向内收 LIMIT_MARGIN。"""
+    bounds = []
+    for joint in range(4):
+        lower, upper = MPC_LIMITS[joint]
+        if lower is None:
+            bounds.append((-math.pi, math.pi))
+        else:
+            bounds.append((float(lower) + MPC_LIMIT_MARGIN,
+                           float(upper) - MPC_LIMIT_MARGIN))
+    return bounds
 
 
 def state_from(observation: dict):
@@ -77,7 +89,7 @@ class TargetController(Controller):
     def __init__(self, target_rate: float):
         self.target_rate = float(target_rate)
         self.target = [0.0, 0.0, 0.0, 0.0]
-        self.bounds = [(-TARGET_LIMIT, TARGET_LIMIT)] * 4
+        self.bounds = target_bounds()
 
     def reset(self, observation: dict) -> None:
         self.target = self.clamp([float(value) for value in observation["angle"]])
@@ -93,7 +105,10 @@ class TargetController(Controller):
 
 
 class PidController(TargetController):
-    """PID 目标位置：比例-积分-微分反馈，各轴力矩按 AXIS_TORQUE_LIMIT 限幅，目标限幅 ±π。"""
+    """PID 目标位置：比例-积分-微分反馈，各轴力矩按 AXIS_TORQUE_LIMIT 限幅。
+
+    目标位置限幅与 MPC 模式相同：大 yaw 取 ±π，其余三轴限制在硬限位内侧 0.07 rad。
+    """
 
     def __init__(self, target_rate: float):
         super().__init__(target_rate)
@@ -160,8 +175,8 @@ class MpcController(TargetController):
 
     每拍求解一个固定时域最优控制问题，代价由角度跟踪、零目标的速度正则化、力矩幅值、
     力矩变化率与关节软限位二次铰链组成，求解器在 C++ 端用反向伴随梯度完成优化。
-    目标位置的产生方式与 PID 模式相同；大 yaw 的目标限幅 ±π，其余三轴的目标限制在
-    硬限位内侧 0.07 rad，与代价里的软限位一致。每拍把当前目标压入长度等于预测步数加一
+    目标位置的产生方式与 PID 模式相同；目标位置限幅由 target_bounds 给出，大 yaw 取 ±π，
+    其余三轴限制在硬限位内侧 0.07 rad，与代价里的软限位一致。每拍把当前目标压入长度等于预测步数加一
     的目标序列，最旧的元素作为当前参考目标，其余元素作为后续各步的预测目标，
     已压入的目标点数值不再变化。预测步数、迭代上限与代价权重取 mpc.controller 的
     robust 参数集合（20 步、12 次迭代）。
@@ -169,12 +184,6 @@ class MpcController(TargetController):
 
     def __init__(self, target_rate: float, model=None):
         super().__init__(target_rate)
-        self.bounds = [
-            (float(MPC_LIMITS[joint][0]) + MPC_LIMIT_MARGIN,
-             float(MPC_LIMITS[joint][1]) - MPC_LIMIT_MARGIN)
-            if MPC_LIMITS[joint][0] is not None else (-TARGET_LIMIT, TARGET_LIMIT)
-            for joint in range(4)
-        ]
         self.model = gd.make_model() if model is None else model
         self.mpc = make_controller(self.model, "robust",
                                    torque_limit=MPC_TORQUE_LIMIT, thread_count=4)

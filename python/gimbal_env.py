@@ -31,7 +31,7 @@ TORQUE_LIMIT = 10.0
 JOINT_LIMITS = ((None, None),
                 (-45.0 * math.pi / 180.0, 5.0 * math.pi / 180.0),
                 (-50.0 * math.pi / 180.0, 50.0 * math.pi / 180.0),
-                (-45.0 * math.pi / 180.0, 45.0 * math.pi / 180.0))
+                (-20.0 * math.pi / 180.0, 10.0 * math.pi / 180.0))
 
 
 def make_terrain_from(config) -> gd.TcrgTerrain:
