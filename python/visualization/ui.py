@@ -46,8 +46,13 @@ IMU 反解的坡度、坡向与 yaw 更新显示，底盘加速度暂未解算�
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
+
+# 关闭 GLX 垂直同步，避免 pybullet 的 GUI 帧率被限制到屏幕刷新率的一半、主循环按帧推进时
+# 仿真变慢。必须在导入 pybullet 之前设置；外部已设置 vblank_mode 时保留外部的值。
+os.environ.setdefault("vblank_mode", "0")
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
