@@ -34,7 +34,7 @@ from mpc.controller import TORQUE_LIMIT, MpcController, controller_parameters
 DT = gimbal_env.DT
 REFINEMENT = gimbal_env.REFINEMENT
 # 参考轨迹的随机阶跃按实车目标模式的移动速度限幅为斜坡
-SCENARIO_STEP_RATE = params.PID_TARGET_RATE
+SCENARIO_STEP_RATE = params.TARGET_RATE
 # 随机阶跃只出现在回合前 60% 的时间，后 25% 作为无阶跃激励的收敛观察段
 SCENARIO_STEP_FRACTION = 0.6
 TAIL_FRACTION = 0.25
@@ -720,7 +720,7 @@ def _template_report(results: dict, criteria: Criteria, seeds, sweep_seeds,
         "## 1 失真定义",
         "",
         "被控对象参数、量测通道、执行增益与时延同时失真，控制器始终使用标称设计参数模型。",
-        "参考轨迹的随机阶跃按实车目标移动速度 params.PID_TARGET_RATE（%.1f rad/s）限幅为斜坡，"
+        "参考轨迹的随机阶跃按实车目标移动速度 params.TARGET_RATE（%.1f rad/s）限幅为斜坡，"
         "并且只出现在回合前 %.0f%% 的时间，后 %.0f%% 作为无阶跃激励的收敛观察段。"
         % (SCENARIO_STEP_RATE, 100.0 * SCENARIO_STEP_FRACTION,
            100.0 * TAIL_FRACTION),

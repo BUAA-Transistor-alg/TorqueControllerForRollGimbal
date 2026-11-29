@@ -93,13 +93,11 @@ class TargetController(Controller):
 
 
 class PidController(TargetController):
-    """PID 目标位置：比例-积分-微分反馈加重力前馈，目标限幅 ±π。"""
+    """PID 目标位置：比例-积分-微分反馈，各轴力矩按 AXIS_TORQUE_LIMIT 限幅，目标限幅 ±π。"""
 
     def __init__(self, target_rate: float):
         super().__init__(target_rate)
         self.integral = [0.0, 0.0, 0.0, 0.0]
-        self.context = gd.Context(1)
-        self.model = gd.make_model()
 
     def reset(self, observation: dict) -> None:
         super().reset(observation)
@@ -110,7 +108,7 @@ class PidController(TargetController):
         self.move_target(inputs, dt)
         angle = np.asarray(observation["angle"], dtype=float)
         velocity = np.asarray(observation["velocity"], dtype=float)
-        feedback = [0.0, 0.0, 0.0, 0.0]
+        torque = [0.0, 0.0, 0.0, 0.0]
         for joint in range(4):
             error = self.target[joint] - angle[joint]
             self.integral[joint] = max(
@@ -120,17 +118,9 @@ class PidController(TargetController):
             value = (params.PID_KP[joint] * error
                      + params.PID_KI[joint] * self.integral[joint]
                      - params.PID_KD[joint] * velocity[joint])
-            feedback[joint] = max(-params.PID_TORQUE_LIMIT,
-                                  min(params.PID_TORQUE_LIMIT, value))
-        terrain, base = scenario_from(observation)
-        gravity = self.context.bias_torque(self.model, terrain, base,
-                                           state_from(observation))
-        return [max(-params.PID_TORQUE_LIMIT,
-                    min(params.PID_TORQUE_LIMIT, feedback[joint] + gravity[joint]))
-                for joint in range(4)]
-
-    def close(self) -> None:
-        self.context.close()
+            limit = params.AXIS_TORQUE_LIMIT[joint]
+            torque[joint] = max(-limit, min(limit, value))
+        return torque
 
 
 class RlController(TargetController):

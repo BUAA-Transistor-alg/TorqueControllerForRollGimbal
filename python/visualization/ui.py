@@ -226,7 +226,7 @@ class Viewer:
         self.locked_roll_angle = None
         self.pressed: set[int] = set()
         self.mode = mode
-        self.target_rate = params.PID_TARGET_RATE if target_rate is None else target_rate
+        self.target_rate = params.TARGET_RATE if target_rate is None else target_rate
         self.policy_path = Path(policy_path) if policy_path else DEFAULT_POLICY
         self.controllers = {}
         self.observation = None
