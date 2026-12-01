@@ -12,6 +12,22 @@
 //
 // 底盘角速度只有绕地面法向的分量：把 ω_4 减去各关节轴的世界方向乘关节角速度得到 ω_0，
 // 再投影到法向得到 ψ̇。底盘参考点的线加速度由导航数据换算，不在此处处理。
+//
+// 底盘姿态倾斜滤波（PoseTracker）：
+//   * 只对坡面旋转 R_G(λ, γ) 做低通滤波：最小旋转族 {R_G(λ, γ)} 与底盘法向方向一一对应，
+//     因此对法向方向做球面测地线插值再重建 R_G，滤波结果仍属于该族；不直接滤 λ、γ 数值，
+//     γ 的整圈跳变与 λ 的范围都不会造成不连续。底盘绕自身 yaw 轴的旋转 Rz(ψ) 不做任何滤波，
+//     ψ 直接取原始测量值。效果是稳定底盘 yaw 旋转轴的朝向（法向 n），yaw 旋转角度保持原始测量。
+//   * 滤波结果不能直接与原始关节角组合出原始 IMU 姿态，因此每帧求解一组修改后的关节角
+//     与一个施加在滤波后底盘姿态上的修正旋转，使
+//         （滤波后底盘姿态 × 修正旋转）× 修改后的关节链 = 原始 IMU 姿态
+//     在浮点精度内严格成立。修正旋转的转角取可达范围内的最小值；在修正最小的前提下，
+//     修改后的关节角尽量贴近原始测量值。能被关节角吸收的失配全部放进关节角，剩余部分
+//     以最小旋转施加到滤波后底盘姿态上。
+//   * roll 固定模式下由调用方指定固定的 roll 轴角度：该关节角不参与吸收，输出等于指定值，
+//     其余关节角与底盘姿态修正承担一致性。完整四轴模式下四个关节角都参与吸收。
+//   * 输出中的关节速度保持原始测量值；yaw 角速度与 yaw 角加速度仍由原始 IMU 与关节测量
+//     反解，不经过滤波。
 
 #include "gimbal_dynamics/math_types.hpp"
 
@@ -19,6 +35,9 @@ namespace tcrg {
 namespace robot {
 
 namespace math = tcrg::gimbal_dynamics::math;
+
+// 倾斜滤波的默认时间常数（秒），默认取 1.0
+inline constexpr double kDefaultTiltTimeConstant = 1.0;
 
 // 头部 IMU 的一帧测量
 struct ImuMeasurement {
@@ -45,26 +64,49 @@ struct ChassisPose {
     double yaw_acceleration = 0.0;  // ψ̈，相邻两帧角速度差分得到
 };
 
+// 一帧解算结果：滤波并修正后的底盘姿态，以及与之一致的修改后关节角
+struct PoseSolution {
+    ChassisPose pose;
+    JointMeasurement joints;
+};
+
 // ZXY 欧拉角与旋转矩阵互转：R = Rz(yaw) Rx(pitch) Ry(roll)
 math::Matrix3d euler_zxy_to_rotation(double yaw, double pitch, double roll);
 void rotation_to_euler_zxy(const math::Matrix3d& rotation, double& yaw, double& pitch, double& roll);
 
-// 单帧反解：yaw 落在 (-π, π]，yaw_acceleration 置零
+// 单帧反解：yaw 落在 (-π, π]，yaw_acceleration 置零；不做倾斜滤波
 ChassisPose solve_chassis_pose(const ImuMeasurement& imu, const JointMeasurement& joints);
 
-// 连续反解：yaw 解卷绕成多圈连续量，yaw_acceleration 由相邻两帧角速度与 elapsed 差分
+// 连续反解：倾斜旋转低通滤波 + 关节角吸收修正，yaw 解卷绕成多圈连续量，
+// yaw_acceleration 由相邻两帧角速度与 elapsed 差分
 class PoseTracker {
 public:
+    // 清除滤波状态与 yaw 连续量状态，保留倾斜时间常数与 roll 固定配置
     void reset();
 
-    // elapsed 为与上一次 update 的实际间隔（秒），首次调用忽略
-    ChassisPose update(const ImuMeasurement& imu, const JointMeasurement& joints, double elapsed);
+    // 倾斜滤波时间常数（秒），必须为有限正值，否则抛 std::invalid_argument
+    void set_tilt_time_constant(double seconds);
+    double tilt_time_constant() const { return tilt_time_constant_; }
+
+    // roll 固定模式：指定固定的 roll 轴角度（rad），必须为有限值，否则抛 std::invalid_argument
+    void set_locked_roll(double angle);
+    void clear_locked_roll();
+    bool roll_locked() const { return roll_locked_; }
+
+    // elapsed 为与上一次 update 的实际间隔（秒），首次调用忽略；返回值中的关节角为修改后值
+    PoseSolution update(const ImuMeasurement& imu, const JointMeasurement& joints, double elapsed);
 
 private:
+    double tilt_time_constant_ = kDefaultTiltTimeConstant;
+    bool roll_locked_ = false;
+    double locked_roll_ = 0.0;
+
     bool initialized_ = false;
-    double yaw_turn_ = 0.0;      // 累计圈数偏移（2π 的整数倍）
-    double last_yaw_ = 0.0;      // 上一帧输出的多圈连续 yaw
-    double last_yaw_rate_ = 0.0; // 上一帧的 yaw 角速度
+    bool has_yaw_ = false;
+    math::Matrix3d filtered_ground_ = math::Matrix3d::identity();
+    double yaw_turn_ = 0.0;       // 累计圈数偏移（2π 的整数倍）
+    double last_yaw_ = 0.0;       // 上一帧输出的多圈连续 yaw
+    double last_yaw_rate_ = 0.0;  // 上一帧的 yaw 角速度
 };
 
 }  // namespace robot

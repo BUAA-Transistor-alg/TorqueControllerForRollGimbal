@@ -1,10 +1,13 @@
-// 校验：chassis_pose.hpp 的 ZXY 欧拉角换算、底盘姿态反解、yaw 连续量、yaw 角速度与角加速度。
+// 校验：chassis_pose.hpp 的 ZXY 欧拉角换算、底盘姿态反解、yaw 连续量、yaw 角速度与角加速度，
+// 以及倾斜旋转低通滤波、关节角吸收、roll 固定模式下的严格一致性。
 //
 // IMU 输入全部由本文件手写的旋转矩阵独立构造：R_4 = R_0 Rz(q1) Ry(q2) Rz(q3) Rx(q4)，
 // R_0 = Rz(gamma) Ry(lambda) Rz(-gamma) Rz(psi)，与 DYNAMICS.md 第 3、6 节一致。
+#include <algorithm>
 #include <cmath>
 #include <cstdio>
 #include <random>
+#include <stdexcept>
 
 #include "robot_ipc/chassis_pose.hpp"
 
@@ -15,6 +18,7 @@ using tcrg::gimbal_dynamics::math::Vector3d;
 using tcrg::robot::ChassisPose;
 using tcrg::robot::ImuMeasurement;
 using tcrg::robot::JointMeasurement;
+using tcrg::robot::PoseSolution;
 using tcrg::robot::PoseTracker;
 
 constexpr double kPi = 3.14159265358979323846264338327950288;
@@ -390,7 +394,8 @@ bool check_yaw_continuity() {
             joints.angle[joint] = joint_angle[joint];
         }
 
-        const ChassisPose pose = tracker.update(imu, joints, elapsed);
+        const PoseSolution solution = tracker.update(imu, joints, elapsed);
+        const ChassisPose& pose = solution.pose;
         yaw.add(true_yaw, pose.yaw);
         if (!initialized) {
             initialized = true;
@@ -506,7 +511,8 @@ bool check_yaw_acceleration() {
     PoseTracker tracker;
     tracker.reset();
     tracker.update(first_imu, joints, 0.0);
-    const ChassisPose pose = tracker.update(second_imu, joints, elapsed);
+    const PoseSolution solution = tracker.update(second_imu, joints, elapsed);
+    const ChassisPose& pose = solution.pose;
 
     const double error =
         std::fabs(pose.yaw_acceleration - yaw_acceleration) / std::fabs(yaw_acceleration);
@@ -514,6 +520,487 @@ bool check_yaw_acceleration() {
         printf("[失败] PoseTracker.update 的 yaw_acceleration：期望 %.17g，实际 %.17g，相对偏差 %.6e，"
                "容差 1e-06\n",
                yaw_acceleration, pose.yaw_acceleration, error);
+        return false;
+    }
+    return true;
+}
+
+// 由底盘姿态与关节链拼接出头部姿态
+Mat3 chassis_matrix(double slope_angle, double slope_direction, double yaw) {
+    return multiply(multiply(multiply(rotation_z(slope_direction), rotation_y(slope_angle)),
+                             rotation_z(-slope_direction)),
+                    rotation_z(yaw));
+}
+
+Mat3 chain_matrix(const double joint_angle[4]) {
+    return multiply(multiply(multiply(rotation_z(joint_angle[0]), rotation_y(joint_angle[1])),
+                             rotation_z(joint_angle[2])),
+                    rotation_x(joint_angle[3]));
+}
+
+double max_difference(const Mat3& lhs, const Mat3& rhs) {
+    double worst = 0.0;
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            worst = std::max(worst, std::fabs(lhs.m[row][column] - rhs.m[row][column]));
+        }
+    }
+    return worst;
+}
+
+// 检查 6：坡度阶跃下倾斜低通滤波的响应，以及滤波后姿态与修改后关节角的正推一致性
+bool check_tilt_filter_step() {
+    const double joint_angle[4] = {0.2, -0.15, 0.05, -0.2};
+    const double slope_direction = 0.2;
+    const double yaw = 0.4;
+    const double slope_after = 0.3;
+    const double elapsed = 0.01;
+    const double tau = 0.3;
+    const double alpha = 1.0 - std::exp(-elapsed / tau);
+
+    PoseTracker tracker;
+    tracker.set_tilt_time_constant(tau);
+    tracker.reset();
+
+    double previous_expected = 0.0;
+    double worst_consistency = 0.0;
+    double worst_yaw = 0.0;
+    double worst_slope = 0.0;
+    double worst_joint = 0.0;
+    for (int frame = 0; frame < 120; ++frame) {
+        const double slope = frame < 10 ? 0.0 : slope_after;
+        const Chain chain = build_chain(slope, slope_direction, yaw, joint_angle);
+        ImuMeasurement imu;
+        if (!fill_imu_angles(chain.head, imu)) {
+            printf("[失败] 倾斜滤波阶跃：IMU 欧拉角构造退化\n");
+            return false;
+        }
+        JointMeasurement joints;
+        for (int joint = 0; joint < 4; ++joint) {
+            joints.angle[joint] = joint_angle[joint];
+        }
+        const PoseSolution solution = tracker.update(imu, joints, elapsed);
+
+        if (frame >= 10) {
+            previous_expected += alpha * (slope_after - previous_expected);
+        }
+        const Mat3 predicted = multiply(chassis_matrix(solution.pose.slope_angle,
+                                                       solution.pose.slope_direction,
+                                                       wrap_angle(solution.pose.yaw)),
+                                        chain_matrix(solution.joints.angle));
+        worst_consistency = std::max(worst_consistency, max_difference(predicted, chain.head));
+        worst_yaw = std::max(worst_yaw, std::fabs(wrap_angle(solution.pose.yaw - yaw)));
+        worst_slope = std::max(worst_slope, std::fabs(solution.pose.slope_angle - previous_expected));
+        for (int joint = 0; joint < 4; ++joint) {
+            worst_joint = std::max(worst_joint,
+                                   std::fabs(solution.joints.angle[joint] - joint_angle[joint]));
+        }
+    }
+    if (worst_consistency > 1.0e-12 || worst_yaw > 1.0e-10 || worst_slope > 1.0e-9) {
+        printf("[失败] 倾斜滤波阶跃：一致性 %.3e，yaw 偏差 %.3e，坡度偏差 %.3e\n",
+               worst_consistency, worst_yaw, worst_slope);
+        return false;
+    }
+    if (!(worst_joint < 0.5)) {
+        printf("[失败] 倾斜滤波阶跃：关节角修改过大 %.3e\n", worst_joint);
+        return false;
+    }
+
+    // 阶跃后保持同一坡度足够长时间，滤波结果应收敛到观测值，关节角回到原始测量值
+    double settled_consistency = 0.0;
+    double final_slope_error = 0.0;
+    double final_joint_error = 0.0;
+    for (int frame = 0; frame < 400; ++frame) {
+        const Chain chain = build_chain(slope_after, slope_direction, yaw, joint_angle);
+        ImuMeasurement imu;
+        if (!fill_imu_angles(chain.head, imu)) {
+            return false;
+        }
+        JointMeasurement joints;
+        for (int joint = 0; joint < 4; ++joint) {
+            joints.angle[joint] = joint_angle[joint];
+        }
+        const PoseSolution solution = tracker.update(imu, joints, elapsed);
+        const Mat3 predicted = multiply(chassis_matrix(solution.pose.slope_angle,
+                                                       solution.pose.slope_direction,
+                                                       wrap_angle(solution.pose.yaw)),
+                                        chain_matrix(solution.joints.angle));
+        settled_consistency = std::max(settled_consistency, max_difference(predicted, chain.head));
+        final_slope_error = std::fabs(solution.pose.slope_angle - slope_after);
+        final_joint_error = 0.0;
+        for (int joint = 0; joint < 4; ++joint) {
+            final_joint_error =
+                std::max(final_joint_error,
+                         std::fabs(solution.joints.angle[joint] - joint_angle[joint]));
+        }
+    }
+    if (settled_consistency > 1.0e-12) {
+        printf("[失败] 倾斜滤波收敛后的一致性：%.3e\n", settled_consistency);
+        return false;
+    }
+    if (final_slope_error > 1.0e-5 || final_joint_error > 1.0e-5) {
+        printf("[失败] 倾斜滤波收敛：坡度偏差 %.3e，关节角偏差 %.3e\n", final_slope_error,
+               final_joint_error);
+        return false;
+    }
+    return true;
+}
+
+// 检查 7：yaw 旋转不经过滤波，坡度不变时关节角也不需要修改
+bool check_yaw_passthrough() {
+    const double joint_angle[4] = {0.3, 0.2, -0.4, 0.1};
+    const double slope_angle = 0.15;
+    const double slope_direction = 0.5;
+    const double yaw_rate = 2.0;
+    const double elapsed = 0.01;
+    const double step = yaw_rate * elapsed;
+    const double start_yaw = -3.0;
+
+    PoseTracker tracker;
+    tracker.set_tilt_time_constant(0.3);
+    tracker.reset();
+
+    double worst_consistency = 0.0;
+    double worst_yaw = 0.0;
+    double worst_joint = 0.0;
+    double previous = 0.0;
+    for (int frame = 0; frame <= 325; ++frame) {
+        const double true_yaw = start_yaw + step * frame;
+        const Chain chain = build_chain(slope_angle, slope_direction, true_yaw, joint_angle);
+        ImuMeasurement imu;
+        if (!fill_imu_angles(chain.head, imu)) {
+            printf("[失败] yaw 直通：IMU 欧拉角构造退化\n");
+            return false;
+        }
+        const Vector3d omega = chain.normal * yaw_rate;
+        const Vector3d gyro = apply(transpose(chain.head), omega);
+        imu.gx = gyro[0];
+        imu.gy = gyro[1];
+        imu.gz = gyro[2];
+        JointMeasurement joints;
+        for (int joint = 0; joint < 4; ++joint) {
+            joints.angle[joint] = joint_angle[joint];
+        }
+        const PoseSolution solution = tracker.update(imu, joints, elapsed);
+        const Mat3 predicted = multiply(chassis_matrix(solution.pose.slope_angle,
+                                                       solution.pose.slope_direction,
+                                                       wrap_angle(solution.pose.yaw)),
+                                        chain_matrix(solution.joints.angle));
+        worst_consistency = std::max(worst_consistency, max_difference(predicted, chain.head));
+        worst_yaw = std::max(worst_yaw, std::fabs(wrap_angle(solution.pose.yaw - true_yaw)));
+        for (int joint = 0; joint < 4; ++joint) {
+            worst_joint = std::max(worst_joint,
+                                   std::fabs(solution.joints.angle[joint] - joint_angle[joint]));
+        }
+        if (frame > 0) {
+            worst_yaw = std::max(worst_yaw, std::fabs(solution.pose.yaw - previous - step));
+        }
+        previous = solution.pose.yaw;
+    }
+    if (worst_consistency > 1.0e-12 || worst_yaw > 1.0e-9 || worst_joint > 1.0e-9) {
+        printf("[失败] yaw 直通：一致性 %.3e，yaw 偏差 %.3e，关节改动 %.3e\n",
+               worst_consistency, worst_yaw, worst_joint);
+        return false;
+    }
+    return true;
+}
+
+// 检查 8：随机姿态序列下，滤波后底盘姿态与修改后关节角正推出的头部姿态始终等于原始 IMU 姿态
+bool check_consistency_random() {
+    std::mt19937 rng(20261203u);
+    std::uniform_real_distribution<double> unit(-1.0, 1.0);
+    double worst_consistency = 0.0;
+    double worst_yaw = 0.0;
+    for (int trial = 0; trial < 10; ++trial) {
+        const double joint_angle[4] = {3.0 * unit(rng), -0.2 + 0.2 * unit(rng),
+                                       0.3 * unit(rng), -0.15 + 0.1 * unit(rng)};
+        double slope_angle = 0.15 + 0.1 * unit(rng);
+        double slope_direction = 3.0 * unit(rng);
+        double yaw = 3.0 * unit(rng);
+        PoseTracker tracker;
+        tracker.set_tilt_time_constant(0.3);
+        tracker.reset();
+        for (int frame = 0; frame < 200; ++frame) {
+            slope_angle += 0.004 * unit(rng);
+            slope_direction += 0.01 * unit(rng);
+            yaw += 0.02 * unit(rng);
+            const Chain chain = build_chain(slope_angle, slope_direction, yaw, joint_angle);
+            ImuMeasurement imu;
+            if (!fill_imu_angles(chain.head, imu)) {
+                break;
+            }
+            JointMeasurement joints;
+            for (int joint = 0; joint < 4; ++joint) {
+                joints.angle[joint] = joint_angle[joint];
+            }
+            const PoseSolution solution = tracker.update(imu, joints, 0.01);
+            const Mat3 predicted = multiply(chassis_matrix(solution.pose.slope_angle,
+                                                           solution.pose.slope_direction,
+                                                           wrap_angle(solution.pose.yaw)),
+                                            chain_matrix(solution.joints.angle));
+            worst_consistency = std::max(worst_consistency, max_difference(predicted, chain.head));
+            worst_yaw = std::max(worst_yaw,
+                                 std::fabs(wrap_angle(solution.pose.yaw - yaw)));
+        }
+    }
+    if (worst_consistency > 1.0e-12) {
+        printf("[失败] 随机姿态一致性：%.3e\n", worst_consistency);
+        return false;
+    }
+    if (worst_yaw > 1.0e-6) {
+        printf("[失败] 随机姿态 yaw 未被完整保留：%.3e\n", worst_yaw);
+        return false;
+    }
+    return true;
+}
+
+// 检查 9：roll 固定模式，固定关节角不参与吸收，其余关节与底盘姿态保证一致性
+bool check_locked_roll() {
+    const double locked_roll = -0.2;
+    const double joint_angle[4] = {0.4, locked_roll, 0.25, -0.15};
+    const double slope_direction = 0.7;
+    double slope_angle = 0.2;
+    double yaw = 0.5;
+
+    PoseTracker tracker;
+    tracker.set_tilt_time_constant(0.3);
+    tracker.set_locked_roll(locked_roll);
+    tracker.reset();
+
+    double worst_consistency = 0.0;
+    double worst_locked = 0.0;
+    for (int frame = 0; frame < 200; ++frame) {
+        slope_angle += 0.002 * std::sin(0.05 * frame);
+        yaw += 0.01;
+        const Chain chain = build_chain(slope_angle, slope_direction, yaw, joint_angle);
+        ImuMeasurement imu;
+        if (!fill_imu_angles(chain.head, imu)) {
+            printf("[失败] roll 固定模式：IMU 欧拉角构造退化\n");
+            return false;
+        }
+        JointMeasurement measured;
+        for (int joint = 0; joint < 4; ++joint) {
+            measured.angle[joint] = joint_angle[joint];
+        }
+        measured.angle[1] = locked_roll + 0.01 * std::sin(0.2 * frame);
+        const PoseSolution solution = tracker.update(imu, measured, 0.01);
+        const Mat3 predicted = multiply(chassis_matrix(solution.pose.slope_angle,
+                                                       solution.pose.slope_direction,
+                                                       wrap_angle(solution.pose.yaw)),
+                                        chain_matrix(solution.joints.angle));
+        worst_consistency = std::max(worst_consistency, max_difference(predicted, chain.head));
+        worst_locked = std::max(worst_locked,
+                                std::fabs(solution.joints.angle[1] - locked_roll));
+    }
+    if (worst_consistency > 1.0e-12 || worst_locked > 1.0e-15) {
+        printf("[失败] roll 固定模式：一致性 %.3e，固定 roll 角偏差 %.3e\n",
+               worst_consistency, worst_locked);
+        return false;
+    }
+
+    // 近奇异构型：roll 固定为 0、小 yaw 与 pitch 都很小时锁定链的可达方向退化，
+    // 关节角无法完全吸收的失配以最小旋转落到底盘姿态上，一致性仍然严格成立
+    PoseTracker singular;
+    singular.set_locked_roll(0.0);
+    singular.reset();
+    const double singular_joint[4] = {0.4, 0.0, 0.05, -0.1};
+    double singular_consistency = 0.0;
+    double singular_locked = 0.0;
+    for (int frame = 0; frame < 60; ++frame) {
+        const double slope = frame < 5 ? 0.0 : 0.15;
+        const Chain chain = build_chain(slope, 0.7, 0.5, singular_joint);
+        ImuMeasurement imu;
+        if (!fill_imu_angles(chain.head, imu)) {
+            printf("[失败] roll 固定近奇异构型：IMU 欧拉角构造退化\n");
+            return false;
+        }
+        JointMeasurement measured;
+        for (int joint = 0; joint < 4; ++joint) {
+            measured.angle[joint] = singular_joint[joint];
+        }
+        const PoseSolution solution = singular.update(imu, measured, 0.01);
+        const Mat3 predicted = multiply(chassis_matrix(solution.pose.slope_angle,
+                                                       solution.pose.slope_direction,
+                                                       wrap_angle(solution.pose.yaw)),
+                                        chain_matrix(solution.joints.angle));
+        singular_consistency = std::max(singular_consistency, max_difference(predicted, chain.head));
+        singular_locked = std::max(singular_locked, std::fabs(solution.joints.angle[1]));
+    }
+    if (singular_consistency > 1.0e-12 || singular_locked > 1.0e-15) {
+        printf("[失败] roll 固定近奇异构型：一致性 %.3e，固定 roll 角偏差 %.3e\n",
+               singular_consistency, singular_locked);
+        return false;
+    }
+    return true;
+}
+
+// 检查 10：坡度噪声被低通滤波压制，yaw 保持原始测量，姿态一致性保持
+bool check_tilt_noise_rejection() {
+    const double joint_angle[4] = {0.3, -0.2, 0.1, -0.1};
+    const double slope_direction = 0.5;
+    const double yaw = 0.3;
+    const double noise = 0.02;
+
+    PoseTracker tracker;
+    tracker.set_tilt_time_constant(0.3);
+    tracker.reset();
+
+    double worst_consistency = 0.0;
+    double worst_yaw = 0.0;
+    double min_slope = 1.0e9;
+    double max_slope = -1.0e9;
+    for (int frame = 0; frame < 160; ++frame) {
+        const double slope = 0.2 + (frame % 2 == 0 ? noise : -noise);
+        const Chain chain = build_chain(slope, slope_direction, yaw, joint_angle);
+        ImuMeasurement imu;
+        if (!fill_imu_angles(chain.head, imu)) {
+            printf("[失败] 坡度噪声抑制：IMU 欧拉角构造退化\n");
+            return false;
+        }
+        JointMeasurement joints;
+        for (int joint = 0; joint < 4; ++joint) {
+            joints.angle[joint] = joint_angle[joint];
+        }
+        const PoseSolution solution = tracker.update(imu, joints, 0.01);
+        const Mat3 predicted = multiply(chassis_matrix(solution.pose.slope_angle,
+                                                       solution.pose.slope_direction,
+                                                       wrap_angle(solution.pose.yaw)),
+                                        chain_matrix(solution.joints.angle));
+        worst_consistency = std::max(worst_consistency, max_difference(predicted, chain.head));
+        worst_yaw = std::max(worst_yaw, std::fabs(wrap_angle(solution.pose.yaw - yaw)));
+        if (frame >= 100) {
+            min_slope = std::min(min_slope, solution.pose.slope_angle);
+            max_slope = std::max(max_slope, solution.pose.slope_angle);
+        }
+    }
+    const double output_range = max_slope - min_slope;
+    if (worst_consistency > 1.0e-12 || worst_yaw > 1.0e-10) {
+        printf("[失败] 坡度噪声抑制：一致性 %.3e，yaw 偏差 %.3e\n", worst_consistency,
+               worst_yaw);
+        return false;
+    }
+    if (!(output_range < 0.5 * 2.0 * noise) || !(output_range >= 0.0)) {
+        printf("[失败] 坡度噪声抑制：输出坡度范围 %.3e 未明显小于输入范围 %.3e\n",
+               output_range, 2.0 * noise);
+        return false;
+    }
+    return true;
+}
+
+// 检查 11：倾斜时间常数与 roll 固定配置的合法性校验、reset 保留配置
+bool check_tracker_configuration() {
+    PoseTracker tracker;
+    if (tracker.tilt_time_constant() != 1.0) {
+        printf("[失败] 倾斜时间常数的默认值不是 1.0 s，实际 %.6f\n",
+               tracker.tilt_time_constant());
+        return false;
+    }
+    bool threw = false;
+    try {
+        tracker.set_tilt_time_constant(0.0);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    if (!threw) {
+        printf("[失败] 倾斜时间常数 0 未被拒绝\n");
+        return false;
+    }
+    threw = false;
+    try {
+        tracker.set_tilt_time_constant(-1.0);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    if (!threw) {
+        printf("[失败] 负倾斜时间常数未被拒绝\n");
+        return false;
+    }
+    threw = false;
+    try {
+        tracker.set_locked_roll(std::nan(""));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    if (!threw) {
+        printf("[失败] 非有限的固定 roll 角未被拒绝\n");
+        return false;
+    }
+    tracker.set_tilt_time_constant(2.0);
+    tracker.set_locked_roll(-0.1);
+    tracker.reset();
+    if (!tracker.roll_locked() || tracker.tilt_time_constant() != 2.0) {
+        printf("[失败] reset 没有保留倾斜时间常数或 roll 固定配置\n");
+        return false;
+    }
+    const double joint_angle[4] = {0.1, 0.5, -0.2, 0.1};
+    const Chain chain = build_chain(0.1, 0.3, 0.2, joint_angle);
+    ImuMeasurement imu;
+    if (!fill_imu_angles(chain.head, imu)) {
+        return false;
+    }
+    JointMeasurement joints;
+    for (int joint = 0; joint < 4; ++joint) {
+        joints.angle[joint] = joint_angle[joint];
+    }
+    const PoseSolution solution = tracker.update(imu, joints, 0.01);
+    if (std::fabs(solution.joints.angle[1] + 0.1) > 1.0e-15) {
+        printf("[失败] reset 后的 roll 固定配置没有生效\n");
+        return false;
+    }
+    tracker.clear_locked_roll();
+    if (tracker.roll_locked()) {
+        printf("[失败] clear_locked_roll 后仍处于固定模式\n");
+        return false;
+    }
+    return true;
+}
+
+// 检查 12：坡向连续变化时 yaw 角仍然保持原始测量值（坡面旋转滤波不引入绕法向的附加旋转）
+bool check_direction_change_yaw() {
+    const double joint_angle[4] = {0.3, -0.2, 0.1, -0.15};
+    const double slope_angle = 0.2;
+    const double yaw = 0.4;
+    double slope_direction = -1.0;
+
+    PoseTracker tracker;
+    tracker.set_tilt_time_constant(0.3);
+    tracker.reset();
+
+    double worst_consistency = 0.0;
+    double worst_yaw = 0.0;
+    double last_direction = 0.0;
+    double observed_direction = 0.0;
+    for (int frame = 0; frame < 600; ++frame) {
+        if (frame < 300) {
+            slope_direction += 0.005;
+        }
+        observed_direction = slope_direction;
+        const Chain chain = build_chain(slope_angle, slope_direction, yaw, joint_angle);
+        ImuMeasurement imu;
+        if (!fill_imu_angles(chain.head, imu)) {
+            printf("[失败] 坡向变化：IMU 欧拉角构造退化\n");
+            return false;
+        }
+        JointMeasurement joints;
+        for (int joint = 0; joint < 4; ++joint) {
+            joints.angle[joint] = joint_angle[joint];
+        }
+        const PoseSolution solution = tracker.update(imu, joints, 0.01);
+        const Mat3 predicted = multiply(chassis_matrix(solution.pose.slope_angle,
+                                                       solution.pose.slope_direction,
+                                                       wrap_angle(solution.pose.yaw)),
+                                        chain_matrix(solution.joints.angle));
+        worst_consistency = std::max(worst_consistency, max_difference(predicted, chain.head));
+        worst_yaw = std::max(worst_yaw, std::fabs(wrap_angle(solution.pose.yaw - yaw)));
+        last_direction = solution.pose.slope_direction;
+    }
+    if (worst_consistency > 1.0e-12 || worst_yaw > 1.0e-12) {
+        printf("[失败] 坡向变化：一致性 %.3e，yaw 偏差 %.3e\n", worst_consistency, worst_yaw);
+        return false;
+    }
+    if (std::fabs(wrap_angle(last_direction - observed_direction)) > 1.0e-5) {
+        printf("[失败] 坡向变化：滤波结果没有跟随观测，偏差 %.3e\n",
+               wrap_angle(last_direction - observed_direction));
         return false;
     }
     return true;
@@ -539,6 +1026,27 @@ int main() {
         ok = false;
     }
     if (!check_yaw_acceleration()) {
+        ok = false;
+    }
+    if (!check_tilt_filter_step()) {
+        ok = false;
+    }
+    if (!check_yaw_passthrough()) {
+        ok = false;
+    }
+    if (!check_consistency_random()) {
+        ok = false;
+    }
+    if (!check_locked_roll()) {
+        ok = false;
+    }
+    if (!check_tilt_noise_rejection()) {
+        ok = false;
+    }
+    if (!check_tracker_configuration()) {
+        ok = false;
+    }
+    if (!check_direction_change_yaw()) {
         ok = false;
     }
     if (!ok) {

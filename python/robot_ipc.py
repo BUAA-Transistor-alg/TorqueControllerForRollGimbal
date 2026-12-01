@@ -68,6 +68,12 @@ _lib.tcrg_robot_ipc_update.restype = ctypes.c_int
 _lib.tcrg_robot_ipc_write_torque.argtypes = [ctypes.c_void_p,
                                              ctypes.POINTER(ctypes.c_double)]
 _lib.tcrg_robot_ipc_write_torque.restype = ctypes.c_int
+_lib.tcrg_robot_ipc_set_tilt_time_constant.argtypes = [ctypes.c_void_p, ctypes.c_double]
+_lib.tcrg_robot_ipc_set_tilt_time_constant.restype = ctypes.c_int
+_lib.tcrg_robot_ipc_set_roll_lock.argtypes = [ctypes.c_void_p, ctypes.c_double]
+_lib.tcrg_robot_ipc_set_roll_lock.restype = ctypes.c_int
+_lib.tcrg_robot_ipc_clear_roll_lock.argtypes = [ctypes.c_void_p]
+_lib.tcrg_robot_ipc_clear_roll_lock.restype = ctypes.c_int
 _lib.tcrg_robot_ipc_last_error.argtypes = []
 _lib.tcrg_robot_ipc_last_error.restype = ctypes.c_char_p
 
@@ -98,8 +104,31 @@ class Robot:
         """清除反解的连续量状态，下一次 update 重新开始解卷绕与角加速度差分。"""
         _lib.tcrg_robot_ipc_reset(self._require())
 
+    def set_tilt_time_constant(self, seconds: float) -> None:
+        """设置底盘倾斜旋转低通滤波的时间常数（秒），必须为有限正值。"""
+        result = _lib.tcrg_robot_ipc_set_tilt_time_constant(self._require(),
+                                                             ctypes.c_double(float(seconds)))
+        if result != 0:
+            raise _error()
+
+    def set_roll_lock(self, roll_angle: float) -> None:
+        """开启 roll 固定模式并指定固定角度（rad），该关节角不参与一致性吸收。"""
+        result = _lib.tcrg_robot_ipc_set_roll_lock(self._require(),
+                                                    ctypes.c_double(float(roll_angle)))
+        if result != 0:
+            raise _error()
+
+    def clear_roll_lock(self) -> None:
+        """关闭 roll 固定模式。"""
+        result = _lib.tcrg_robot_ipc_clear_roll_lock(self._require())
+        if result != 0:
+            raise _error()
+
     def update(self) -> TcrgRobotObservation:
-        """读取一帧观测并反解；失败时抛出 RuntimeError。"""
+        """读取一帧观测并反解；失败时抛出 RuntimeError。
+
+        observation.angle 是与滤波后底盘姿态一致的修改后关节角。
+        """
         observation = TcrgRobotObservation()
         result = _lib.tcrg_robot_ipc_update(self._require(), ctypes.byref(observation))
         if result != 0:

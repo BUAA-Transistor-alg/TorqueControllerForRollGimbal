@@ -114,19 +114,19 @@ int tcrg_robot_ipc_update(TcrgRobot* robot, TcrgRobotObservation* observation) {
     }
 
     const double elapsed = robot->has_update ? now - robot->last_server_time : 0.0;
-    const tcrg::robot::ChassisPose pose =
+    const tcrg::robot::PoseSolution solution =
         robot->tracker.update(snapshot.imu, snapshot.joints, elapsed);
 
     for (int joint = 0; joint < 4; ++joint) {
-        observation->angle[joint] = snapshot.joints.angle[joint];
-        observation->velocity[joint] = snapshot.joints.velocity[joint];
+        observation->angle[joint] = solution.joints.angle[joint];
+        observation->velocity[joint] = solution.joints.velocity[joint];
         observation->torque[joint] = snapshot.torque[joint];
     }
-    observation->slope_angle = pose.slope_angle;
-    observation->slope_direction = pose.slope_direction;
-    observation->base_yaw = pose.yaw;
-    observation->base_yaw_rate = pose.yaw_rate;
-    observation->base_yaw_acceleration = pose.yaw_acceleration;
+    observation->slope_angle = solution.pose.slope_angle;
+    observation->slope_direction = solution.pose.slope_direction;
+    observation->base_yaw = solution.pose.yaw;
+    observation->base_yaw_rate = solution.pose.yaw_rate;
+    observation->base_yaw_acceleration = solution.pose.yaw_acceleration;
     observation->base_acceleration[0] = 0.0;
     observation->base_acceleration[1] = 0.0;
     observation->base_acceleration[2] = 0.0;
@@ -136,6 +136,43 @@ int tcrg_robot_ipc_update(TcrgRobot* robot, TcrgRobotObservation* observation) {
 
     robot->has_update = true;
     robot->last_server_time = now;
+    return 0;
+}
+
+int tcrg_robot_ipc_set_tilt_time_constant(TcrgRobot* robot, double seconds) {
+    if (robot == nullptr) {
+        set_error("参数为空");
+        return 1;
+    }
+    try {
+        robot->tracker.set_tilt_time_constant(seconds);
+        return 0;
+    } catch (const std::exception& error) {
+        set_error(error.what());
+        return 2;
+    }
+}
+
+int tcrg_robot_ipc_set_roll_lock(TcrgRobot* robot, double roll_angle) {
+    if (robot == nullptr) {
+        set_error("参数为空");
+        return 1;
+    }
+    try {
+        robot->tracker.set_locked_roll(roll_angle);
+        return 0;
+    } catch (const std::exception& error) {
+        set_error(error.what());
+        return 2;
+    }
+}
+
+int tcrg_robot_ipc_clear_roll_lock(TcrgRobot* robot) {
+    if (robot == nullptr) {
+        set_error("参数为空");
+        return 1;
+    }
+    robot->tracker.clear_locked_roll();
     return 0;
 }
 
