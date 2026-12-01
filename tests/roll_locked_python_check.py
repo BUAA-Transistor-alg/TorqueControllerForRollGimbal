@@ -89,6 +89,62 @@ def limit_hinge(angle, lower, upper, margin):
     return 0.0
 
 
+
+
+def internal_truth_raw():
+    """按参数灵敏度的 56 维原始参数布局（每刚体 10 个分块）打包真值参数。"""
+    values = np.zeros(56)
+    for body in range(4):
+        values[10 * body] = params.MASSES[body]
+        for component in range(3):
+            values[10 * body + 1 + component] = params.COM[body][component]
+        for component in range(6):
+            values[10 * body + 4 + component] = params.INERTIA[body][component]
+    for joint in range(4):
+        for component in range(3):
+            values[40 + 3 * joint + component] = params.JOINT_OFFSETS[joint][component]
+        values[52 + joint] = params.DAMPING[joint]
+    return values
+
+
+def model_from_internal(raw):
+    """由 56 维原始参数布局构造模型（各刚体的质量、质心、惯量分块排列）。"""
+    masses = [float(raw[10 * body]) for body in range(4)]
+    com = [[float(raw[10 * body + 1 + component]) for component in range(3)]
+           for body in range(4)]
+    inertia = [[float(raw[10 * body + 4 + slot]) for slot in range(6)]
+               for body in range(4)]
+    offsets = [[float(raw[40 + 3 * joint + component]) for component in range(3)]
+               for joint in range(4)]
+    damping = [float(raw[52 + joint]) for joint in range(4)]
+    return gd.make_model(masses, com, inertia, offsets, damping)
+
+
+def spatial_from_internal(raw):
+    """把 56 维原始参数换成 44 维空间惯性基参数：每刚体质量、一阶矩与原点空间惯量。"""
+    values = np.zeros(44)
+    for body in range(4):
+        base_index = 10 * body
+        mass = float(raw[base_index])
+        com = np.array([raw[base_index + 1 + component] for component in range(3)],
+                       dtype=float)
+        inertia = np.array([[raw[base_index + 4], raw[base_index + 7], raw[base_index + 8]],
+                            [raw[base_index + 7], raw[base_index + 5], raw[base_index + 9]],
+                            [raw[base_index + 8], raw[base_index + 9], raw[base_index + 6]]],
+                           dtype=float)
+        values[base_index] = mass
+        values[base_index + 1:base_index + 4] = mass * com
+        spatial = inertia + mass * (float(com @ com) * np.eye(3) - np.outer(com, com))
+        values[base_index + 4] = spatial[0, 0]
+        values[base_index + 5] = spatial[1, 1]
+        values[base_index + 6] = spatial[2, 2]
+        values[base_index + 7] = spatial[0, 1]
+        values[base_index + 8] = spatial[0, 2]
+        values[base_index + 9] = spatial[1, 2]
+    values[40:44] = raw[52:56]
+    return values
+
+
 def forward_loss(context, model, locked_angle, terrain, base, initial, torques,
                  targets_angle, targets_velocity, weights, previous_torque, dt, refinement):
     state = gd.make_roll_locked_state(
@@ -213,8 +269,67 @@ def main():
                                  for i in range(3)))
         print(f"Python 一体化前向与逐步前向末状态最大偏差 = {simulate_error:.3e}")
 
+        raw_internal = internal_truth_raw()
+        parameter_model = model_from_internal(raw_internal)
+        parameter_weights = {"angle_weights": [1.0, 1.0, 1.0],
+                             "velocity_weights": [0.1, 0.1, 0.1],
+                             "torque_weights": [0.01, 0.01, 0.01]}
+        parameter_loss, parameter_gradient, parameter_final = (
+            context.roll_locked_parameter_gradient(
+                parameter_model, locked_angle, terrain, base, initial, torques,
+                target_angle=target_angle, target_velocity=None, step=dt,
+                refinement=refinement, **parameter_weights))
+        parameter_gradient = np.array(parameter_gradient)
+        parameter_scale = max(1.0, float(np.max(np.abs(parameter_gradient))))
+        max_parameter_gradient_error = 0.0
+        for index in range(56):
+            epsilon = 1e-6 * max(1.0, abs(float(raw_internal[index])))
+            plus = raw_internal.copy()
+            minus = raw_internal.copy()
+            plus[index] += epsilon
+            minus[index] -= epsilon
+            plus_loss = context.roll_locked_parameter_gradient(
+                model_from_internal(plus), locked_angle, terrain, base, initial, torques,
+                target_angle=target_angle, target_velocity=None, step=dt,
+                refinement=refinement, **parameter_weights)[0]
+            minus_loss = context.roll_locked_parameter_gradient(
+                model_from_internal(minus), locked_angle, terrain, base, initial, torques,
+                target_angle=target_angle, target_velocity=None, step=dt,
+                refinement=refinement, **parameter_weights)[0]
+            difference = (plus_loss - minus_loss) / (2.0 * epsilon)
+            max_parameter_gradient_error = max(
+                max_parameter_gradient_error,
+                abs(difference - parameter_gradient[index]) / parameter_scale)
+        print(f"Python 参数灵敏度与中心差分最大相对偏差 = "
+              f"{max_parameter_gradient_error:.3e}")
+
+        second_internal = raw_internal.copy()
+        for body in range(4):
+            second_internal[10 * body] *= 1.06 if body % 2 == 0 else 0.95
+            for slot in range(6):
+                second_internal[10 * body + 4 + slot] *= 1.04
+            for component in range(3):
+                second_internal[10 * body + 1 + component] += 0.001 * (component - 1)
+        locked_state = gd.make_roll_locked_state([0.2, -0.1, 0.15], [0.3, -0.2, 0.1])
+        acceleration = [0.5, -0.3, 0.2]
+        first_torque = np.array(context.roll_locked_inverse_dynamics(
+            parameter_model, locked_angle, terrain, base[0], locked_state, acceleration))
+        second_torque = np.array(context.roll_locked_inverse_dynamics(
+            model_from_internal(second_internal), locked_angle, terrain, base[0],
+            locked_state, acceleration))
+        basis = np.array(context.roll_locked_inertial_basis(
+            parameter_model, locked_angle, terrain, base[0], locked_state, acceleration))
+        spatial_delta = (spatial_from_internal(second_internal)
+                         - spatial_from_internal(raw_internal))
+        predicted = spatial_delta @ basis
+        basis_scale = max(1.0, float(np.max(np.abs(second_torque - first_torque))))
+        max_basis_error = (float(np.max(np.abs(predicted - (second_torque - first_torque))))
+                           / basis_scale)
+        print(f"Python 惯性基线性一致性最大相对偏差 = {max_basis_error:.3e}")
+
         if (max_parameter_error > 1e-12 or loss_error > 1e-9 or final_error > 1e-9
-                or max_gradient_error > 2e-6 or simulate_error > 1e-9):
+                or max_gradient_error > 2e-6 or simulate_error > 1e-9
+                or max_parameter_gradient_error > 1e-4 or max_basis_error > 1e-10):
             raise SystemExit("Python 绑定校验失败")
         print("Python 绑定校验通过")
 

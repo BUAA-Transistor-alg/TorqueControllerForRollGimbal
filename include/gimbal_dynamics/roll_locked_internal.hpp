@@ -10,6 +10,7 @@
 #include <array>
 
 #include "gimbal_dynamics/math_types.hpp"
+#include "gimbal_dynamics/parameters.hpp"
 #include "gimbal_dynamics/roll_locked.hpp"
 
 namespace tcrg::gimbal_dynamics {
@@ -31,6 +32,7 @@ Matrix3 local_rotation(int joint, Real angle);
 // 三自由度链的位姿、关节原点、轴与质心，位置均相对底盘参考点。
 struct ChainT {
     Vector3 normal = Vector3::zero();
+    Matrix3 base_rotation = Matrix3::identity();  // R_0
     std::array<Matrix3, 3> rotation{};
     std::array<Vector3, 3> joint_origin{};
     std::array<Vector3, 3> offset{};  // r_i = R_{i-1} o_i
@@ -103,6 +105,41 @@ StageJacobians evaluate_stage_jacobians(const StageData& stage, const ModelT& mo
 // 单子步 RK4 的传播子 W = ∂y'/∂y 与输入 Jacobian Ψ = ∂y'/∂τ。
 void assemble_substep(const StageJacobians stage[4], Real h, Matrix6& propagation,
                       Matrix63& input_jacobian);
+
+// 合并模型参数布局：三个刚体各 10 个（质量、质心 3、绕质心惯量 6），
+// 三个关节偏置各 3 个，三个粘性阻尼。参数灵敏度按这个顺序排列。
+inline constexpr int kMergedBodyParameterCount = 10;
+inline constexpr int kMergedOffsetParameterCount = 9;
+inline constexpr int kMergedDampingParameterCount = 3;
+inline constexpr int kMergedParameterCount =
+    3 * kMergedBodyParameterCount + kMergedOffsetParameterCount + kMergedDampingParameterCount;
+
+// 阶段参数 Jacobian ∂f/∂p（6×42），p 为合并模型参数。
+using ParameterJacobian = math::Matrix<Real, 6, kMergedParameterCount>;
+
+ParameterJacobian evaluate_stage_parameter_jacobian(const StageData& stage,
+                                                    const ModelT& model);
+
+// 整子步参数 Jacobian 与传播子。
+void assemble_parameter_substep(const StageJacobians stage[4],
+                                const ParameterJacobian stage_parameter[4], Real h,
+                                Matrix6& propagation, ParameterJacobian& parameter_jacobian);
+
+// 原始四自由度参数到合并模型参数的 Jacobian（42×56）。
+math::Matrix<Real, kMergedParameterCount, parameters::kParameterCount>
+merge_parameter_jacobian(const ModelParameters& original, Real locked_angle);
+
+// 合并模型的空间惯性基（33×3）：三个刚体各 10 个（质量、一阶矩 3、绕本体系原点的
+// 空间惯量 6）加三个阻尼。它是参数灵敏度与参数辨识共用的中间量。
+using MergedInertialBasis = math::Matrix<Real, 33, 3>;
+MergedInertialBasis evaluate_merged_inertial_basis(const ModelT& model, const Terrain& terrain,
+                                                   const BaseState& base, const StateT& state,
+                                                   const Vector3& acceleration);
+
+// 合并模型的逆动力学：τ = M q̈ + D q̇ + b。
+Vector3 evaluate_inverse_dynamics(const ModelT& model, const Terrain& terrain,
+                                  const BaseState& base, const StateT& state,
+                                  const Vector3& acceleration);
 
 // 单个 RK4 阶段的输入，供反向伴随重算阶段量。
 struct StageInput {

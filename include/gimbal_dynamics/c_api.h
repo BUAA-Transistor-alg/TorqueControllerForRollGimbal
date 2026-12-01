@@ -130,6 +130,8 @@ int tcrg_inverse_dynamics(const TcrgContext* context, const TcrgModel* model,
 
 // 参数灵敏度：返回损失、损失对 56 个原始参数的梯度以及末端状态。
 // torque 长度为 num_steps*4；target 由 loss_spec 指定。
+// 56 个原始参数的顺序为按刚体分块：第 i 个刚体依次是质量、质心 x、y、z、惯量
+// xx、yy、zz、xy、xz、yz（共 10 个），随后是 o1..o4 各 3 个分量，最后是 d1..d4。
 int tcrg_parameter_gradient(const TcrgContext* context, const TcrgModel* model,
                             const TcrgTerrain* terrain, const TcrgBaseState* base,
                             const TcrgState* initial, const double* torque,
@@ -219,6 +221,40 @@ int tcrg_roll_locked_control_gradient(const TcrgContext* context, const TcrgMode
                                       size_t num_steps, double step, int refinement,
                                       const TcrgRollLockedControlLoss* loss_spec, double* loss,
                                       TcrgRollLockedState* final_state, double* gradient);
+
+// 逆动力学：给定三个关节的角加速度，返回三个关节力矩
+// τ = M q̈ + D q̇ + b，内部先按锁定角合并模型。
+int tcrg_roll_locked_inverse_dynamics(const TcrgContext* context, const TcrgModel* model,
+                                      double locked_angle, const TcrgTerrain* terrain,
+                                      const TcrgBaseState* base,
+                                      const TcrgRollLockedState* state, const double qdd[3],
+                                      double torque[3]);
+
+// 参数灵敏度：返回损失、损失对原四自由度模型 56 个原始参数的梯度与末端状态。
+// 损失权重与目标来自 loss_spec，target_angle / target_velocity 长度均为 num_steps*3，
+// 三个分量依次为大 yaw、小 yaw、pitch；目标指针为空时按零处理。torque 长度 num_steps*3，
+// gradient 长度 56，顺序与 tcrg_parameter_gradient 的 56 个原始参数一致
+// （按刚体分块：每刚体质量、质心 x、y、z、惯量 xx、yy、zz、xy、xz、yz，随后
+// o1..o4，最后 d1..d4）。
+int tcrg_roll_locked_parameter_gradient(const TcrgContext* context, const TcrgModel* model,
+                                        double locked_angle, const TcrgTerrain* terrain,
+                                        const TcrgBaseState* base,
+                                        const TcrgRollLockedState* initial,
+                                        const double* torque, size_t num_steps, double step,
+                                        int refinement, const TcrgLossSpec* loss_spec,
+                                        double* loss, TcrgRollLockedState* final_state,
+                                        double gradient[56]);
+
+// 惯性基：几何参数取 model 的关节安装偏置，锁定角为 locked_angle。
+// qdd 为三个关节的角加速度；返回关节力矩对 44 个空间惯性基参数的导数，
+// 每个刚体 10 个（质量、一阶矩 3 个、绕本体系原点的空间惯量 6 个，惯量分量顺序
+// xx、yy、zz、xy、xz、yz），其后是 4 个粘性阻尼；basis[参数][关节]，关节顺序为
+// 大 yaw、小 yaw、pitch。
+int tcrg_roll_locked_inertial_basis(const TcrgContext* context, const TcrgModel* model,
+                                    double locked_angle, const TcrgTerrain* terrain,
+                                    const TcrgBaseState* base,
+                                    const TcrgRollLockedState* state, const double qdd[3],
+                                    double basis[44][3]);
 
 // 创建 MPC 求解器：model 在创建时固定，thread_count 为参与阶段 Jacobian 计算的线程数。
 // 求解器内部维护热启动解与上一拍实际力矩，Python 或 C 调用方只需提供当前状态与目标。

@@ -1,4 +1,5 @@
-// C 接口冒烟校验：锁定 roll 轴三自由度模型的参数、前向仿真、控制量梯度与错误返回。
+// C 接口冒烟校验：锁定 roll 轴三自由度模型的参数、前向仿真、控制量梯度、
+// 参数灵敏度、惯性基与错误返回。
 #include <math.h>
 #include <stdio.h>
 
@@ -45,6 +46,198 @@ static void fill_model(TcrgModel* model) {
         model->damping[body] = 0.01;
     }
     model->gravity = 9.81;
+}
+
+static double model_parameter_value(const TcrgModel* model, int index) {
+    if (index < 40) {
+        const int body = index / 10;
+        const int slot = index % 10;
+        if (slot == 0) {
+            return model->mass[body];
+        }
+        if (slot <= 3) {
+            return model->com[body][slot - 1];
+        }
+        return model->inertia[body][slot - 4];
+    }
+    if (index < 52) {
+        const int local = index - 40;
+        return model->joint_offsets[local / 3][local % 3];
+    }
+    return model->damping[index - 52];
+}
+
+static void perturb_model(TcrgModel* model, int index, double delta) {
+    if (index < 40) {
+        const int body = index / 10;
+        const int slot = index % 10;
+        if (slot == 0) {
+            model->mass[body] += delta;
+        } else if (slot <= 3) {
+            model->com[body][slot - 1] += delta;
+        } else {
+            model->inertia[body][slot - 4] += delta;
+        }
+    } else if (index < 52) {
+        const int local = index - 40;
+        model->joint_offsets[local / 3][local % 3] += delta;
+    } else {
+        model->damping[index - 52] += delta;
+    }
+}
+
+static void spatial_parameters(const TcrgModel* model, double values[44]) {
+    for (int body = 0; body < 4; ++body) {
+        const int base = 10 * body;
+        const double mass = model->mass[body];
+        const double com[3] = {model->com[body][0], model->com[body][1], model->com[body][2]};
+        const double* components = model->inertia[body];
+        const double inertia[3][3] = {
+            {components[0], components[3], components[4]},
+            {components[3], components[1], components[5]},
+            {components[4], components[5], components[2]},
+        };
+        const double squared = com[0] * com[0] + com[1] * com[1] + com[2] * com[2];
+        values[base] = mass;
+        for (int component = 0; component < 3; ++component) {
+            values[base + 1 + component] = mass * com[component];
+        }
+        for (int row = 0; row < 3; ++row) {
+            for (int column = 0; column < 3; ++column) {
+                const double value =
+                    inertia[row][column] +
+                    mass * ((row == column ? squared : 0.0) - com[row] * com[column]);
+                if (row == column) {
+                    values[base + 4 + row] = value;
+                } else if (row < column) {
+                    const int slot = row == 0 ? (column == 1 ? 7 : 8) : 9;
+                    values[base + slot] = value;
+                }
+            }
+        }
+    }
+    for (int joint = 0; joint < 4; ++joint) {
+        values[40 + joint] = model->damping[joint];
+    }
+}
+
+static int check_parameter_gradient(TcrgContext* context, const TcrgModel* model,
+                                    double locked_angle, const TcrgTerrain* terrain,
+                                    const TcrgBaseState* base, const TcrgRollLockedState* initial,
+                                    const double* torques, size_t steps,
+                                    const double* targets_angle, double gradient[56]) {
+    TcrgLossSpec loss_spec;
+    for (int joint = 0; joint < 3; ++joint) {
+        loss_spec.angle_weights[joint] = 1.0;
+        loss_spec.velocity_weights[joint] = 0.1;
+        loss_spec.torque_weights[joint] = 0.01;
+    }
+    loss_spec.target_angle = targets_angle;
+    loss_spec.target_velocity = NULL;
+    TcrgRollLockedState state;
+    double loss_value = 0.0;
+    if (tcrg_roll_locked_parameter_gradient(context, model, locked_angle, terrain, base, initial,
+                                            torques, steps, 0.01, 2, &loss_spec, &loss_value,
+                                            &state, gradient) != 0) {
+        printf("参数梯度失败：%s\n", tcrg_last_error());
+        return 0;
+    }
+    if (!isfinite(loss_value) || !finite_vector(gradient, 56)) {
+        printf("参数梯度包含非有限值\n");
+        return 0;
+    }
+
+    double scale = 1.0;
+    for (int index = 0; index < 56; ++index) {
+        const double magnitude = fabs(gradient[index]);
+        if (magnitude > scale) {
+            scale = magnitude;
+        }
+    }
+    double max_error = 0.0;
+    for (int index = 0; index < 56; ++index) {
+        const double epsilon = 1e-6 * (1.0 + fabs(model_parameter_value(model, index)));
+        TcrgModel plus = *model;
+        TcrgModel minus = *model;
+        perturb_model(&plus, index, epsilon);
+        perturb_model(&minus, index, -epsilon);
+        double plus_loss = 0.0;
+        double minus_loss = 0.0;
+        double unused[56];
+        TcrgRollLockedState unused_state;
+        if (tcrg_roll_locked_parameter_gradient(context, &plus, locked_angle, terrain, base,
+                                                initial, torques, steps, 0.01, 2, &loss_spec,
+                                                &plus_loss, &unused_state, unused) != 0) {
+            printf("正扰动参数梯度失败：%s\n", tcrg_last_error());
+            return 0;
+        }
+        if (tcrg_roll_locked_parameter_gradient(context, &minus, locked_angle, terrain, base,
+                                                initial, torques, steps, 0.01, 2, &loss_spec,
+                                                &minus_loss, &unused_state, unused) != 0) {
+            printf("负扰动参数梯度失败：%s\n", tcrg_last_error());
+            return 0;
+        }
+        const double numeric = (plus_loss - minus_loss) / (2.0 * epsilon);
+        if (fabs(numeric - gradient[index]) / scale > max_error) {
+            max_error = fabs(numeric - gradient[index]) / scale;
+        }
+    }
+    printf("C 接口参数梯度与中心差分最大相对偏差 = %.3e\n", max_error);
+    return max_error < 1e-4;
+}
+
+static int check_inertial_basis(TcrgContext* context, const TcrgModel* model,
+                                double locked_angle, const TcrgTerrain* terrain,
+                                const TcrgBaseState* base) {
+    TcrgRollLockedState state = {{0.2, -0.1, 0.15}, {0.3, -0.2, 0.1}};
+    const double acceleration[3] = {0.5, -0.3, 0.2};
+    TcrgModel second = *model;
+    for (int body = 0; body < 4; ++body) {
+        second.mass[body] *= (body % 2 == 0) ? 1.06 : 0.95;
+        for (int component = 0; component < 6; ++component) {
+            second.inertia[body][component] *= 1.04;
+        }
+        for (int component = 0; component < 3; ++component) {
+            second.com[body][component] += 0.001 * (double)(component - 1);
+        }
+    }
+    double first_torque[3];
+    double second_torque[3];
+    double basis[44][3];
+    if (tcrg_roll_locked_inverse_dynamics(context, model, locked_angle, terrain, base, &state,
+                                          acceleration, first_torque) != 0) {
+        printf("逆动力学失败：%s\n", tcrg_last_error());
+        return 0;
+    }
+    if (tcrg_roll_locked_inverse_dynamics(context, &second, locked_angle, terrain, base, &state,
+                                          acceleration, second_torque) != 0) {
+        printf("扰动模型逆动力学失败：%s\n", tcrg_last_error());
+        return 0;
+    }
+    if (tcrg_roll_locked_inertial_basis(context, model, locked_angle, terrain, base, &state,
+                                        acceleration, basis) != 0) {
+        printf("惯性基失败：%s\n", tcrg_last_error());
+        return 0;
+    }
+    double first_values[44];
+    double second_values[44];
+    spatial_parameters(model, first_values);
+    spatial_parameters(&second, second_values);
+    double max_error = 0.0;
+    for (int row = 0; row < 3; ++row) {
+        double predicted = 0.0;
+        for (int parameter = 0; parameter < 44; ++parameter) {
+            predicted += (second_values[parameter] - first_values[parameter]) *
+                         basis[parameter][row];
+        }
+        const double actual = second_torque[row] - first_torque[row];
+        const double error = fabs(predicted - actual) / (1.0 + fabs(actual));
+        if (error > max_error) {
+            max_error = error;
+        }
+    }
+    printf("C 接口惯性基线性一致性最大相对偏差 = %.3e\n", max_error);
+    return max_error < 1e-10;
 }
 
 int main(void) {
@@ -139,6 +332,51 @@ int main(void) {
         printf("损失或梯度包含非有限值\n");
         tcrg_context_destroy(context);
         return 1;
+    }
+
+    double parameter_gradient[56];
+    if (!check_parameter_gradient(context, &model, locked_angle, &terrain, &base, &initial,
+                                  torques, steps, targets_angle, parameter_gradient)) {
+        tcrg_context_destroy(context);
+        return 1;
+    }
+    TcrgLossSpec parameter_spec;
+    for (int joint = 0; joint < 3; ++joint) {
+        parameter_spec.angle_weights[joint] = 1.0;
+        parameter_spec.velocity_weights[joint] = 0.1;
+        parameter_spec.torque_weights[joint] = 0.01;
+    }
+    parameter_spec.target_angle = targets_angle;
+    parameter_spec.target_velocity = NULL;
+    double parameter_loss = 0.0;
+    if (!check_inertial_basis(context, &model, locked_angle, &terrain, &base)) {
+        tcrg_context_destroy(context);
+        return 1;
+    }
+    if (tcrg_roll_locked_parameter_gradient(NULL, &model, locked_angle, &terrain, &base,
+                                            &initial, torques, steps, 0.01, 2, &parameter_spec,
+                                            &parameter_loss, &final_state,
+                                            parameter_gradient) != 1) {
+        printf("参数梯度空上下文没有返回参数错误\n");
+        tcrg_context_destroy(context);
+        return 1;
+    }
+    if (tcrg_roll_locked_parameter_gradient(context, &model, locked_angle, &terrain, &base,
+                                            &initial, torques, 0, 0.01, 2, &parameter_spec,
+                                            &parameter_loss, &final_state,
+                                            parameter_gradient) != 1) {
+        printf("参数梯度零步数没有返回参数错误\n");
+        tcrg_context_destroy(context);
+        return 1;
+    }
+    {
+        double basis[44][3];
+        if (tcrg_roll_locked_inertial_basis(NULL, &model, locked_angle, &terrain, &base,
+                                            &initial, torque, basis) != 1) {
+            printf("惯性基空上下文没有返回参数错误\n");
+            tcrg_context_destroy(context);
+            return 1;
+        }
     }
 
     if (tcrg_roll_locked_forward_step(NULL, &model, locked_angle, &terrain, &base, &initial,

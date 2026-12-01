@@ -58,7 +58,8 @@ Vector3 evaluate_bias_direction(const StageData& stage, const ModelT& model,
                                 const std::array<Vector3, 3>& delta_axis,
                                 const std::array<Vector3, 3>& delta_com,
                                 const std::array<Vector3, 3>& delta_offset,
-                                const std::array<Real, 3>& delta_velocity) {
+                                const std::array<Real, 3>& delta_velocity,
+                                const std::array<Vector3, 3>* delta_com_local = nullptr) {
     const ChainT& chain = stage.chain;
     const BiasInternals& internals = stage.bias_internals;
     Vector3 previous_omega = chain.normal * stage.base.yaw_rate;
@@ -94,7 +95,11 @@ Vector3 evaluate_bias_direction(const StageData& stage, const ModelT& model,
             math::cross(previous_omega, math::cross(previous_omega, delta_offset[body]));
 
         const Vector3 com_relative = chain.rotation[body] * model.bodies[body].com;
-        const Vector3 delta_com_relative = delta_rotation[body] * model.bodies[body].com;
+        Vector3 delta_com_relative = delta_rotation[body] * model.bodies[body].com;
+        if (delta_com_local != nullptr) {
+            // 质心参数方向：质心在自身坐标系中的扰动按当前姿态转到世界系
+            delta_com_relative += chain.rotation[body] * (*delta_com_local)[body];
+        }
         const Vector3 delta_com_acceleration =
             delta_origin_acceleration + math::cross(delta_alpha_body, com_relative) +
             math::cross(alpha, delta_com_relative) +
@@ -186,6 +191,35 @@ Matrix3 evaluate_mass_direction(const StageData& stage, const ModelT& model,
     return delta_mass;
 }
 
+// 直接给出各刚体扰动力与扰动力偶时的偏置力矩方向导数，用于质量与惯量参数方向。
+Vector3 evaluate_bias_from_force_couple(const StageData& stage,
+                                        const std::array<Vector3, 3>& delta_force,
+                                        const std::array<Vector3, 3>& delta_couple) {
+    const ChainT& chain = stage.chain;
+    Vector3 delta_bias = Vector3::zero();
+    Vector3 child_force = Vector3::zero();
+    Vector3 child_moment = Vector3::zero();
+    for (int body = 2; body >= 0; --body) {
+        Vector3 delta_moment =
+            delta_couple[body] +
+            math::cross(chain.com[body] - chain.joint_origin[body], delta_force[body]);
+        if (body < 2) {
+            delta_moment +=
+                child_moment +
+                math::cross(chain.joint_origin[body + 1] - chain.joint_origin[body],
+                            child_force);
+        }
+        delta_bias[body] = math::dot(chain.axis[body], delta_moment);
+        child_force += delta_force[body];
+        child_moment = delta_moment;
+    }
+    return delta_bias;
+}
+
+// 惯量的对称分量顺序：xx、yy、zz、xy、xz、yz
+constexpr int kInertiaRow[6] = {0, 1, 2, 0, 0, 1};
+constexpr int kInertiaColumn[6] = {0, 1, 2, 1, 2, 2};
+
 }  // namespace
 
 StageJacobians evaluate_stage_jacobians(const StageData& stage, const ModelT& model) {
@@ -258,6 +292,155 @@ void assemble_substep(const StageJacobians stage[4], Real h, Matrix6& propagatio
     const Matrix63 b4 = stage[3].input + stage[3].state * b3 * h;
     input_jacobian =
         (b1 + b2 * Real(2) + b3 * Real(2) + b4) * (h / Real(6));
+}
+
+ParameterJacobian evaluate_stage_parameter_jacobian(const StageData& stage,
+                                                    const ModelT& model) {
+    ParameterJacobian result;
+    result.setZero();
+    // 阻尼方向：∂q̈/∂d_j = M^{-1} (-e_j q̇_j)
+    for (int joint = 0; joint < 3; ++joint) {
+        Vector3 right_hand_side = Vector3::zero();
+        right_hand_side[joint] = -stage.velocity[joint];
+        const Vector3 column = stage.factor.solve(right_hand_side);
+        const int parameter = 3 * kMergedBodyParameterCount + kMergedOffsetParameterCount + joint;
+        for (int row = 0; row < 3; ++row) {
+            result(3 + row, parameter) = column[row];
+        }
+    }
+
+    const Vector3 gravity = Vector3::from(Real(0), Real(0), -model.gravity);
+    for (int body = 0; body < 3; ++body) {
+        // 质量方向：δM = Jvᵀ Jv，δF = a_com − g
+        {
+            std::array<Vector3, 3> delta_force{};
+            std::array<Vector3, 3> delta_couple{};
+            delta_force[body] = stage.bias_internals.com_acceleration[body] - gravity;
+            const Vector3 delta_bias =
+                evaluate_bias_from_force_couple(stage, delta_force, delta_couple);
+            const Matrix3 delta_mass = math::transpose(stage.velocity_jacobian[body]) *
+                                       stage.velocity_jacobian[body];
+            const Vector3 right_hand_side = -(delta_bias + delta_mass * stage.acceleration);
+            const Vector3 column = stage.factor.solve(right_hand_side);
+            const int parameter = kMergedBodyParameterCount * body;
+            for (int row = 0; row < 3; ++row) {
+                result(3 + row, parameter) = column[row];
+            }
+        }
+        // 惯量方向：δM = Jwᵀ δI_w Jw，δN = δI_w α + ω × (δI_w ω)
+        for (int slot = 0; slot < 6; ++slot) {
+            Matrix3 inertia_direction = Matrix3::zero();
+            inertia_direction(kInertiaRow[slot], kInertiaColumn[slot]) = Real(1);
+            if (kInertiaRow[slot] != kInertiaColumn[slot]) {
+                inertia_direction(kInertiaColumn[slot], kInertiaRow[slot]) = Real(1);
+            }
+            const Matrix3 inertia_world_direction =
+                stage.chain.rotation[body] * inertia_direction *
+                math::transpose(stage.chain.rotation[body]);
+            const Vector3& omega = stage.bias_internals.omega[body];
+            const Vector3& alpha = stage.bias_internals.alpha[body];
+            std::array<Vector3, 3> delta_force{};
+            std::array<Vector3, 3> delta_couple{};
+            delta_couple[body] = inertia_world_direction * alpha +
+                                 math::cross(omega, inertia_world_direction * omega);
+            const Vector3 delta_bias =
+                evaluate_bias_from_force_couple(stage, delta_force, delta_couple);
+            const Matrix3 delta_mass =
+                math::transpose(stage.angular_jacobian[body]) * inertia_world_direction *
+                stage.angular_jacobian[body];
+            const Vector3 right_hand_side = -(delta_bias + delta_mass * stage.acceleration);
+            const Vector3 column = stage.factor.solve(right_hand_side);
+            const int parameter = kMergedBodyParameterCount * body + 4 + slot;
+            for (int row = 0; row < 3; ++row) {
+                result(3 + row, parameter) = column[row];
+            }
+        }
+        // 质心方向：质心在自身坐标系中的扰动按当前姿态转到世界系
+        for (int axis = 0; axis < 3; ++axis) {
+            std::array<Matrix3, 3> delta_rotation{};
+            std::array<Vector3, 3> delta_origin{};
+            std::array<Vector3, 3> delta_axis{};
+            std::array<Vector3, 3> delta_com{};
+            std::array<Vector3, 3> delta_offset{};
+            std::array<Vector3, 3> delta_com_local{};
+            std::array<Real, 3> delta_velocity = {Real(0), Real(0), Real(0)};
+            const Vector3 local = Vector3::unit(axis);
+            delta_com_local[body] = local;
+            delta_com[body] = stage.chain.rotation[body] * local;
+            const Matrix3 delta_mass =
+                evaluate_mass_direction(stage, model, delta_rotation, delta_origin,
+                                        delta_axis, delta_com);
+            const Vector3 delta_bias =
+                evaluate_bias_direction(stage, model, delta_rotation, delta_origin,
+                                        delta_axis, delta_com, delta_offset, delta_velocity,
+                                        &delta_com_local);
+            const Vector3 right_hand_side = -(delta_bias + delta_mass * stage.acceleration);
+            const Vector3 column = stage.factor.solve(right_hand_side);
+            const int parameter = kMergedBodyParameterCount * body + 1 + axis;
+            for (int row = 0; row < 3; ++row) {
+                result(3 + row, parameter) = column[row];
+            }
+        }
+    }
+
+    // 关节偏置方向：偏置在父坐标系中的扰动按父刚体姿态转到世界系
+    for (int joint = 0; joint < 3; ++joint) {
+        const Matrix3 parent_rotation =
+            (joint == 0) ? stage.chain.base_rotation : stage.chain.rotation[joint - 1];
+        for (int axis = 0; axis < 3; ++axis) {
+            const Vector3 offset_direction = parent_rotation * Vector3::unit(axis);
+            std::array<Matrix3, 3> delta_rotation{};
+            std::array<Vector3, 3> delta_origin{};
+            std::array<Vector3, 3> delta_axis{};
+            std::array<Vector3, 3> delta_com{};
+            std::array<Vector3, 3> delta_offset{};
+            std::array<Real, 3> delta_velocity = {Real(0), Real(0), Real(0)};
+            for (int body = 0; body < 3; ++body) {
+                if (body >= joint) {
+                    delta_origin[body] = offset_direction;
+                }
+                delta_com[body] = delta_origin[body];
+                delta_offset[body] =
+                    delta_origin[body] -
+                    (body > 0 ? delta_origin[body - 1] : Vector3::zero());
+            }
+            const Matrix3 delta_mass =
+                evaluate_mass_direction(stage, model, delta_rotation, delta_origin,
+                                        delta_axis, delta_com);
+            const Vector3 delta_bias =
+                evaluate_bias_direction(stage, model, delta_rotation, delta_origin,
+                                        delta_axis, delta_com, delta_offset, delta_velocity);
+            const Vector3 right_hand_side = -(delta_bias + delta_mass * stage.acceleration);
+            const Vector3 column = stage.factor.solve(right_hand_side);
+            const int parameter = 3 * kMergedBodyParameterCount + 3 * joint + axis;
+            for (int row = 0; row < 3; ++row) {
+                result(3 + row, parameter) = column[row];
+            }
+        }
+    }
+    return result;
+}
+
+void assemble_parameter_substep(const StageJacobians stage[4],
+                                const ParameterJacobian stage_parameter[4], Real h,
+                                Matrix6& propagation,
+                                ParameterJacobian& parameter_jacobian) {
+    const Matrix6 identity = Matrix6::identity();
+    const Matrix6 a2 = identity + stage[0].state * (Real(0.5) * h);
+    const Matrix6 a3 = identity + stage[1].state * a2 * (Real(0.5) * h);
+    const Matrix6 a4 = identity + stage[2].state * a3 * h;
+    propagation = identity + (stage[0].state + stage[1].state * a2 * Real(2) +
+                              stage[2].state * a3 * Real(2) + stage[3].state * a4) *
+                                 (h / Real(6));
+    const ParameterJacobian basis1 = stage_parameter[0];
+    const ParameterJacobian basis2 =
+        stage_parameter[1] + stage[1].state * basis1 * (Real(0.5) * h);
+    const ParameterJacobian basis3 =
+        stage_parameter[2] + stage[2].state * basis2 * (Real(0.5) * h);
+    const ParameterJacobian basis4 =
+        stage_parameter[3] + stage[3].state * basis3 * h;
+    parameter_jacobian = (basis1 + basis2 * Real(2) + basis3 * Real(2) + basis4) *
+                         (h / Real(6));
 }
 
 }  // namespace detail

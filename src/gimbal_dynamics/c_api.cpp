@@ -677,6 +677,136 @@ int tcrg_roll_locked_control_gradient(const TcrgContext* context, const TcrgMode
     }
 }
 
+int tcrg_roll_locked_inverse_dynamics(const TcrgContext* context, const TcrgModel* model,
+                                      double locked_angle, const TcrgTerrain* terrain,
+                                      const TcrgBaseState* base,
+                                      const TcrgRollLockedState* state, const double qdd[3],
+                                      double torque[3]) {
+    if (context == nullptr || model == nullptr || terrain == nullptr || base == nullptr ||
+        state == nullptr || qdd == nullptr || torque == nullptr) {
+        set_error("参数为空指针");
+        return 1;
+    }
+    try {
+        using namespace tcrg::gimbal_dynamics;
+        const roll_locked::Vector3 result = roll_locked::inverse_dynamics(
+            convert_model(*model), locked_angle, convert_terrain(*terrain),
+            convert_base(*base), convert_roll_locked_state(*state),
+            convert_roll_locked_vector(qdd));
+        for (int joint = 0; joint < 3; ++joint) {
+            torque[joint] = result[joint];
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        set_error(error.what());
+        return 2;
+    }
+}
+
+int tcrg_roll_locked_parameter_gradient(const TcrgContext* context, const TcrgModel* model,
+                                        double locked_angle, const TcrgTerrain* terrain,
+                                        const TcrgBaseState* base,
+                                        const TcrgRollLockedState* initial,
+                                        const double* torque, size_t num_steps, double step,
+                                        int refinement, const TcrgLossSpec* loss_spec,
+                                        double* loss, TcrgRollLockedState* final_state,
+                                        double gradient[56]) {
+    if (context == nullptr || model == nullptr || terrain == nullptr || base == nullptr ||
+        initial == nullptr || torque == nullptr || loss_spec == nullptr || loss == nullptr ||
+        final_state == nullptr || gradient == nullptr) {
+        set_error("参数为空指针");
+        return 1;
+    }
+    if (num_steps == 0) {
+        set_error("num_steps 必须大于 0");
+        return 1;
+    }
+    try {
+        using namespace tcrg::gimbal_dynamics;
+        roll_locked::ForwardInputT input;
+        input.model = convert_model(*model);
+        input.locked_angle = locked_angle;
+        input.terrain = convert_terrain(*terrain);
+        input.initial = convert_roll_locked_state(*initial);
+        const BaseStateT<double> base_state = convert_base(*base);
+        std::vector<BaseStateT<double>> bases(num_steps, base_state);
+        std::vector<roll_locked::Vector3> torques(num_steps);
+        for (size_t k = 0; k < num_steps; ++k) {
+            torques[k] = roll_locked::Vector3::from(torque[k * 3], torque[k * 3 + 1],
+                                                    torque[k * 3 + 2]);
+        }
+        for (int joint = 0; joint < 3; ++joint) {
+            input.loss.angle_weights[joint] = loss_spec->angle_weights[joint];
+            input.loss.velocity_weights[joint] = loss_spec->velocity_weights[joint];
+            input.loss.torque_weights[joint] = loss_spec->torque_weights[joint];
+        }
+        std::vector<roll_locked::Vector3> targets_angle(num_steps);
+        std::vector<roll_locked::Vector3> targets_velocity(num_steps);
+        if (loss_spec->target_angle != nullptr) {
+            for (size_t k = 0; k < num_steps; ++k) {
+                targets_angle[k] = roll_locked::Vector3::from(
+                    loss_spec->target_angle[k * 3], loss_spec->target_angle[k * 3 + 1],
+                    loss_spec->target_angle[k * 3 + 2]);
+            }
+            input.loss.target_angle = targets_angle.data();
+        }
+        if (loss_spec->target_velocity != nullptr) {
+            for (size_t k = 0; k < num_steps; ++k) {
+                targets_velocity[k] = roll_locked::Vector3::from(
+                    loss_spec->target_velocity[k * 3], loss_spec->target_velocity[k * 3 + 1],
+                    loss_spec->target_velocity[k * 3 + 2]);
+            }
+            input.loss.target_velocity = targets_velocity.data();
+        }
+        input.base = bases.data();
+        input.torque = torques.data();
+        input.num_steps = num_steps;
+        input.spec.step = step;
+        input.spec.refinement = refinement;
+        roll_locked::ParameterGradientOutputT output;
+        roll_locked::simulate_and_parameter_gradient(input, output);
+        *loss = output.loss;
+        store_roll_locked_state(output.final_state, final_state);
+        for (int index = 0; index < 56; ++index) {
+            gradient[index] = output.gradient[index];
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        set_error(error.what());
+        return 2;
+    }
+}
+
+int tcrg_roll_locked_inertial_basis(const TcrgContext* context, const TcrgModel* model,
+                                    double locked_angle, const TcrgTerrain* terrain,
+                                    const TcrgBaseState* base,
+                                    const TcrgRollLockedState* state, const double qdd[3],
+                                    double basis[44][3]) {
+    if (context == nullptr || model == nullptr || terrain == nullptr || base == nullptr ||
+        state == nullptr || qdd == nullptr || basis == nullptr) {
+        set_error("参数为空指针");
+        return 1;
+    }
+    try {
+        using namespace tcrg::gimbal_dynamics;
+        const roll_locked::StateT state_value = convert_roll_locked_state(*state);
+        const roll_locked::Vector3 acceleration = convert_roll_locked_vector(qdd);
+        math::Matrix<double, roll_locked::kInertialBasisCount, 3> values;
+        roll_locked::inertial_basis(convert_model(*model), locked_angle,
+                                    convert_terrain(*terrain), convert_base(*base),
+                                    state_value, acceleration, values);
+        for (int parameter = 0; parameter < roll_locked::kInertialBasisCount; ++parameter) {
+            for (int joint = 0; joint < 3; ++joint) {
+                basis[parameter][joint] = values(parameter, joint);
+            }
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        set_error(error.what());
+        return 2;
+    }
+}
+
 TcrgMpc* tcrg_mpc_create(const TcrgModel* model, const TcrgMpcConfig* config,
                          int thread_count) {
     if (model == nullptr || config == nullptr) {

@@ -1,5 +1,6 @@
 // 校验：锁定 roll 轴三自由度模型的合并参数、前向动力学与控制量梯度。
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <random>
@@ -444,6 +445,143 @@ bool check_simulation_and_gradient(std::mt19937& rng, int trials) {
     return max_loss_error < 1e-12 && max_gradient_error < 2e-6;
 }
 
+// 原四自由度模型的空间惯性基参数：4 个刚体各 10 个（质量、一阶矩 3、绕本体系原点的
+// 空间惯量 6），随后 4 个粘性阻尼，共 44 个。
+std::array<double, 44> original_spatial_parameters(const ModelParametersT<double>& model) {
+    std::array<double, 44> values{};
+    for (int body = 0; body < 4; ++body) {
+        const int base = 10 * body;
+        const double mass = model.bodies[body].mass;
+        const Vector3& com = model.bodies[body].com;
+        const Matrix3& inertia = model.bodies[body].inertia;
+        values[base] = mass;
+        for (int component = 0; component < 3; ++component) {
+            values[base + 1 + component] = mass * com[component];
+        }
+        const double squared = math::dot(com, com);
+        for (int row = 0; row < 3; ++row) {
+            for (int column = 0; column < 3; ++column) {
+                const double value = inertia(row, column) +
+                                     mass * ((row == column ? squared : 0.0) -
+                                             com[row] * com[column]);
+                if (row == column) {
+                    values[base + 4 + row] = value;
+                } else if (row < column) {
+                    const int slot = row == 0 ? (column == 1 ? 7 : 8) : 9;
+                    values[base + slot] = value;
+                }
+            }
+        }
+    }
+    for (int joint = 0; joint < 4; ++joint) {
+        values[40 + joint] = model.damping[joint];
+    }
+    return values;
+}
+
+roll_locked::ForwardInputT parameter_input(const Problem& problem,
+                                           const ModelParametersT<double>& model) {
+    roll_locked::ForwardInputT input = problem.input;
+    input.model = model;
+    input.base = problem.base.data();
+    input.torque = problem.torque.data();
+    input.loss.target_angle = problem.target_angle.data();
+    input.loss.target_velocity = problem.target_velocity.data();
+    input.loss.previous_torque = nullptr;
+    input.loss.torque_rate_weights = Vector3::zero();
+    input.loss.limit_weights = Vector3::zero();
+    return input;
+}
+
+bool check_parameter_gradient(std::mt19937& rng, int trials) {
+    double max_loss_error = 0.0;
+    double max_gradient_error = 0.0;
+    for (int trial = 0; trial < trials; ++trial) {
+        Problem problem = make_problem(rng);
+        const ModelParametersT<double> model = problem.input.model;
+        const roll_locked::ForwardInputT input = parameter_input(problem, model);
+        roll_locked::ParameterGradientOutputT output;
+        roll_locked::simulate_and_parameter_gradient(input, output);
+        roll_locked::ForwardOutputT forward;
+        roll_locked::simulate(input, forward);
+        max_loss_error = std::max(max_loss_error,
+                                  std::fabs(output.loss - forward.loss) /
+                                      std::max(1.0, std::fabs(forward.loss)));
+
+        double scale = 1.0;
+        for (int parameter = 0; parameter < parameters::kParameterCount; ++parameter) {
+            scale = std::max(scale, std::fabs(output.gradient[parameter]));
+        }
+        for (int parameter = 0; parameter < parameters::kParameterCount; ++parameter) {
+            const double value = parameters::value(model, parameter);
+            const double epsilon = 1e-6 * std::max(1.0, std::fabs(value));
+            ModelParametersT<double> plus = model;
+            ModelParametersT<double> minus = model;
+            parameters::add_parameter(plus, parameter, epsilon);
+            parameters::add_parameter(minus, parameter, -epsilon);
+            roll_locked::ForwardOutputT plus_output;
+            roll_locked::ForwardOutputT minus_output;
+            roll_locked::simulate(parameter_input(problem, plus), plus_output);
+            roll_locked::simulate(parameter_input(problem, minus), minus_output);
+            const double difference = (plus_output.loss - minus_output.loss) / (2.0 * epsilon);
+            max_gradient_error =
+                std::max(max_gradient_error,
+                         std::fabs(difference - output.gradient[parameter]) / scale);
+        }
+    }
+    printf("参数灵敏度：损失与数值最大相对偏差 = %.3e\n", max_loss_error);
+    printf("参数灵敏度与中心差分最大相对偏差 = %.3e\n", max_gradient_error);
+    return max_loss_error < 1e-12 && max_gradient_error < 2e-4;
+}
+
+bool check_inertial_basis(std::mt19937& rng, int trials) {
+    double max_error = 0.0;
+    for (int trial = 0; trial < trials; ++trial) {
+        const ModelParametersT<double> model = random_model(rng);
+        ModelParametersT<double> second = model;
+        for (int body = 0; body < 4; ++body) {
+            second.bodies[body].mass *= 1.0 + 0.08 * (body % 2 == 0 ? 1.0 : -0.6);
+            for (int row = 0; row < 3; ++row) {
+                for (int column = 0; column < 3; ++column) {
+                    second.bodies[body].inertia(row, column) *=
+                        1.0 + 0.05 * ((body + row + column) % 3 - 1);
+                }
+            }
+            for (int component = 0; component < 3; ++component) {
+                second.bodies[body].com[component] += 0.001 * (component - 1);
+            }
+        }
+        const TerrainT<double> terrain = random_terrain(rng);
+        const BaseStateT<double> base = random_base(rng);
+        roll_locked::StateT state;
+        state.angle = random_vector3(rng, 1.0);
+        state.velocity = random_vector3(rng, 1.0);
+        const Vector3 acceleration = random_vector3(rng, 2.0);
+        const double locked_angle = 0.5 * (0.2 - std::uniform_real_distribution<double>(0.0, 1.0)(rng));
+        math::Matrix<double, roll_locked::kInertialBasisCount, 3> basis;
+        roll_locked::inertial_basis(model, locked_angle, terrain, base, state, acceleration,
+                                    basis);
+        const Vector3 first = roll_locked::inverse_dynamics(model, locked_angle, terrain, base,
+                                                            state, acceleration);
+        const Vector3 shifted = roll_locked::inverse_dynamics(second, locked_angle, terrain,
+                                                              base, state, acceleration);
+        const std::array<double, 44> first_values = original_spatial_parameters(model);
+        const std::array<double, 44> second_values = original_spatial_parameters(second);
+        for (int row = 0; row < 3; ++row) {
+            double predicted = 0.0;
+            for (int parameter = 0; parameter < roll_locked::kInertialBasisCount; ++parameter) {
+                predicted +=
+                    (second_values[parameter] - first_values[parameter]) * basis(parameter, row);
+            }
+            const double actual = shifted[row] - first[row];
+            max_error = std::max(max_error, std::fabs(predicted - actual) /
+                                                std::max(1.0, std::fabs(actual)));
+        }
+    }
+    printf("惯性基线性一致性最大相对偏差 = %.3e\n", max_error);
+    return max_error < 1e-10;
+}
+
 bool check_boundaries(std::mt19937& rng) {
     const ModelParametersT<double> model = random_model(rng);
     const TerrainT<double> terrain = random_terrain(rng);
@@ -495,6 +633,8 @@ int main() {
     ok = check_forward(rng, 200) && ok;
     ok = check_lock_torque_equivalence(rng, 20) && ok;
     ok = check_simulation_and_gradient(rng, 20) && ok;
+    ok = check_parameter_gradient(rng, 5) && ok;
+    ok = check_inertial_basis(rng, 10) && ok;
     ok = check_boundaries(rng) && ok;
     ok = check_invalid(rng) && ok;
     if (!ok) {

@@ -4,6 +4,7 @@
 #include <stdexcept>
 
 #include "gimbal_dynamics/model_evaluation.hpp"
+#include "gimbal_dynamics/roll_locked_merge.hpp"
 
 namespace tcrg::gimbal_dynamics {
 namespace roll_locked {
@@ -34,21 +35,6 @@ Matrix3 local_rotation(int joint, Real angle) {
 }
 
 namespace {
-
-Matrix3 outer_product(const Vector3& value) {
-    Matrix3 result = Matrix3::zero();
-    for (int row = 0; row < 3; ++row) {
-        for (int column = 0; column < 3; ++column) {
-            result(row, column) = value[row] * value[column];
-        }
-    }
-    return result;
-}
-
-// 合并刚体的惯量平行轴项：m (|d|^2 I - d d^T)
-Matrix3 parallel_axis(Real mass, const Vector3& d) {
-    return (Matrix3::identity() * math::dot(d, d) - outer_product(d)) * mass;
-}
 
 void validate_merged(const ModelT& model) {
     const Real tolerance = std::is_same<Real, float>::value ? Real(1e-5) : Real(1e-9);
@@ -111,6 +97,7 @@ ChainT evaluate_chain(const ModelT& model, const Terrain& terrain, const BaseSta
     chain.normal = terrain_rotation * Vector3::unit(2);
     const Matrix3 base_rotation =
         terrain_rotation * tcrg::gimbal_dynamics::detail::rotation_z<Real>(base.yaw);
+    chain.base_rotation = base_rotation;
     Matrix3 parent_rotation = base_rotation;
     Vector3 parent_origin = Vector3::zero();
     for (int joint = 0; joint < 3; ++joint) {
@@ -278,6 +265,14 @@ Vector3 Cholesky3::solve(const Vector3& rhs) const {
     return result;
 }
 
+Vector3 evaluate_inverse_dynamics(const ModelT& model, const Terrain& terrain,
+                                  const BaseState& base, const StateT& state,
+                                  const Vector3& acceleration) {
+    StageData data;
+    evaluate_stage_data(model, terrain, base, state, Vector3::zero(), data);
+    return data.bias + data.mass * acceleration + math::elementwise(model.damping, state.velocity);
+}
+
 Vector3 solve3(const Matrix3& mass, const Vector3& rhs) {
     Cholesky3 factor;
     factor.factorize(mass);
@@ -311,42 +306,61 @@ ModelT merge_model(const ModelParameters& original, Real locked_angle) {
     if (!std::isfinite(static_cast<double>(locked_angle))) {
         throw std::invalid_argument("锁定角度必须是有限值");
     }
+    // 原始参数校验与转换；合并计算在 roll_locked_merge.hpp 中，同时对 double 与
+    // 参数微分标量可用，保证参数灵敏度与求值使用同一份公式。
     const tcrg::gimbal_dynamics::detail::ScalarModelParameters<Real> scalar =
         tcrg::gimbal_dynamics::detail::convert_model<Real>(original);
+    Real parameters[56];
+    for (int body = 0; body < 4; ++body) {
+        parameters[10 * body] = scalar.bodies[body].mass;
+        for (int component = 0; component < 3; ++component) {
+            parameters[10 * body + 1 + component] = scalar.bodies[body].com[component];
+        }
+        const Matrix3& inertia = scalar.bodies[body].inertia;
+        parameters[10 * body + 4] = inertia(0, 0);
+        parameters[10 * body + 5] = inertia(1, 1);
+        parameters[10 * body + 6] = inertia(2, 2);
+        parameters[10 * body + 7] = inertia(0, 1);
+        parameters[10 * body + 8] = inertia(0, 2);
+        parameters[10 * body + 9] = inertia(1, 2);
+    }
+    for (int joint = 0; joint < 4; ++joint) {
+        for (int component = 0; component < 3; ++component) {
+            parameters[40 + 3 * joint + component] = scalar.joint_offsets[joint][component];
+        }
+        parameters[52 + joint] = scalar.damping[joint];
+    }
     const Matrix3 F = tcrg::gimbal_dynamics::detail::rotation_y<Real>(locked_angle);
-
-    const Real mass1 = scalar.bodies[0].mass;
-    const Real mass2 = scalar.bodies[1].mass;
-    const Real mass12 = mass1 + mass2;
-    const Vector3& com1 = scalar.bodies[0].com;
-    const Vector3& com2 = scalar.bodies[1].com;
-    const Vector3& offset2 = scalar.joint_offsets[1];
-    const Matrix3& inertia1 = scalar.bodies[0].inertia;
-    const Matrix3& inertia2 = scalar.bodies[1].inertia;
-
-    const Vector3 com12 =
-        (mass12 > Real(0)) ? (com1 * mass1 + (offset2 + F * com2) * mass2) / mass12
-                           : Vector3::zero();
-    const Vector3 d1 = com1 - com12;
-    const Vector3 d2 = offset2 + F * com2 - com12;
-    const Matrix3 inertia12 = inertia1 + detail::parallel_axis(mass1, d1) +
-                              F * inertia2 * math::transpose(F) +
-                              detail::parallel_axis(mass2, d2);
+    Real rotation[3][3];
+    for (int row = 0; row < 3; ++row) {
+        for (int column = 0; column < 3; ++column) {
+            rotation[row][column] = F(row, column);
+        }
+    }
+    const bool positive_mass12 = (parameters[0] + parameters[10]) > Real(0);
+    const detail::MergedParametersT<Real> merged =
+        detail::merge_parameters<Real>(parameters, rotation, positive_mass12);
 
     ModelT model;
-    model.bodies[0].mass = mass12;
-    model.bodies[0].com = com12;
-    model.bodies[0].inertia = inertia12;
-    model.bodies[1].mass = scalar.bodies[2].mass;
-    model.bodies[1].com = scalar.bodies[2].com;
-    model.bodies[1].inertia = scalar.bodies[2].inertia;
-    model.bodies[2].mass = scalar.bodies[3].mass;
-    model.bodies[2].com = scalar.bodies[3].com;
-    model.bodies[2].inertia = scalar.bodies[3].inertia;
-    model.joint_offsets[0] = scalar.joint_offsets[0];
-    model.joint_offsets[1] = offset2 + F * scalar.joint_offsets[2];
-    model.joint_offsets[2] = scalar.joint_offsets[3];
-    model.damping = Vector3::from(scalar.damping[0], scalar.damping[2], scalar.damping[3]);
+    for (int body = 0; body < 3; ++body) {
+        model.bodies[body].mass = merged.mass[body];
+        for (int component = 0; component < 3; ++component) {
+            model.bodies[body].com[component] = merged.com[body].data[component];
+            model.joint_offsets[body][component] =
+                merged.joint_offsets[body].data[component];
+        }
+        const detail::MergeMatrix3<Real>& inertia = merged.inertia[body];
+        model.bodies[body].inertia(0, 0) = inertia.data[0][0];
+        model.bodies[body].inertia(1, 1) = inertia.data[1][1];
+        model.bodies[body].inertia(2, 2) = inertia.data[2][2];
+        model.bodies[body].inertia(0, 1) = inertia.data[0][1];
+        model.bodies[body].inertia(1, 0) = inertia.data[1][0];
+        model.bodies[body].inertia(0, 2) = inertia.data[0][2];
+        model.bodies[body].inertia(2, 0) = inertia.data[2][0];
+        model.bodies[body].inertia(1, 2) = inertia.data[1][2];
+        model.bodies[body].inertia(2, 1) = inertia.data[2][1];
+        model.damping[body] = merged.damping[body];
+    }
     model.gravity = scalar.gravity;
     model.fixed_rotations[0] = Matrix3::identity();
     model.fixed_rotations[1] = F;
@@ -364,6 +378,13 @@ Vector3 forward_dynamics(const ModelT& model, const Terrain& terrain, const Base
     state.velocity = velocity;
     detail::evaluate_stage_data(model, terrain, base, state, torque, data);
     return data.acceleration;
+}
+
+Vector3 inverse_dynamics(const ModelParameters& model, Real locked_angle, const Terrain& terrain,
+                         const BaseState& base, const StateT& state,
+                         const Vector3& acceleration) {
+    const ModelT merged = merge_model(model, locked_angle);
+    return detail::evaluate_inverse_dynamics(merged, terrain, base, state, acceleration);
 }
 
 }  // namespace roll_locked

@@ -20,6 +20,7 @@ set(GIMBAL_BACKEND_SOURCES
     src/gimbal_dynamics/roll_locked_model.cpp
     src/gimbal_dynamics/roll_locked_simulation.cpp
     src/gimbal_dynamics/roll_locked_gradient.cpp
+    src/gimbal_dynamics/roll_locked_parameter_gradient.cpp
     src/gimbal_dynamics/thread_pool.cpp
     src/gimbal_dynamics/backend_runner.cpp
 )

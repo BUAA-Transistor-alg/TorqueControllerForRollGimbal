@@ -12,6 +12,7 @@
 
 #include "gimbal_dynamics/dynamics_model.hpp"
 #include "gimbal_dynamics/math_types.hpp"
+#include "gimbal_dynamics/parameters.hpp"
 #include "gimbal_dynamics/simulation.hpp"
 
 namespace tcrg::gimbal_dynamics {
@@ -88,9 +89,39 @@ struct GradientOutputT {
     std::vector<Vector3> gradient;             // num_steps
 };
 
+// 参数灵敏度输出：损失、末端状态与损失对原四自由度模型 56 个原始参数的梯度。
+struct ParameterGradientOutputT {
+    Real loss = Real(0);
+    StateT final_state;
+    math::Vector<Real, parameters::kParameterCount> gradient =
+        math::Vector<Real, parameters::kParameterCount>::zero();
+};
+
+// 前向仿真并计算损失对 56 个原始参数的解析梯度；梯度经由给定锁定角合并后的
+// 三自由度模型传播，损失定义与 simulate 相同。
+Real simulate_and_parameter_gradient(const ForwardInputT& input,
+                                     ParameterGradientOutputT& output);
+
+// 惯性基维度：40 个空间惯性基参数（4 个刚体各 10 个）加 4 个粘性阻尼。
+inline constexpr int kInertialBasisCount = 44;
+
+// 惯性基：给定状态与三个关节的角加速度，返回关节力矩对原四自由度模型 44 个空间
+// 惯性基参数（每个刚体的质量、一阶矩 3 个分量、绕本体系原点的空间惯量 6 个分量）
+// 与 4 个粘性阻尼的导数，几何参数保持当前值。basis[参数][关节]。
+void inertial_basis(const ModelParameters& model, Real locked_angle, const Terrain& terrain,
+                    const BaseState& base, const StateT& state,
+                    const Vector3& acceleration,
+                    math::Matrix<Real, kInertialBasisCount, 3>& basis);
+
 // 单步前向动力学：q̈ = M^{-1}(τ - D q̇ - b)。
 Vector3 forward_dynamics(const ModelT& model, const Terrain& terrain, const BaseState& base,
                          const Vector3& angle, const Vector3& velocity, const Vector3& torque);
+
+// 逆动力学：给定三个关节的角加速度，返回三个关节力矩
+// τ = M q̈ + D q̇ + b，内部先按锁定角合并模型。
+Vector3 inverse_dynamics(const ModelParameters& model, Real locked_angle, const Terrain& terrain,
+                         const BaseState& base, const StateT& state,
+                         const Vector3& acceleration);
 
 // 仅前向仿真；同时记录每个主步的损失。
 Real simulate(const ForwardInputT& input, ForwardOutputT& output);

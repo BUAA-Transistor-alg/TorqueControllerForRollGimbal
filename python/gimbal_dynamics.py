@@ -381,6 +381,45 @@ def _bind_roll_locked() -> None:
         ctypes.POINTER(ctypes.c_double),
     ]
     _lib.tcrg_roll_locked_control_gradient.restype = ctypes.c_int
+    _lib.tcrg_roll_locked_parameter_gradient.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(TcrgModel),
+        ctypes.c_double,
+        ctypes.POINTER(TcrgTerrain),
+        ctypes.POINTER(TcrgBaseState),
+        ctypes.POINTER(TcrgRollLockedState),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.c_size_t,
+        ctypes.c_double,
+        ctypes.c_int,
+        ctypes.POINTER(TcrgLossSpec),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(TcrgRollLockedState),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    _lib.tcrg_roll_locked_parameter_gradient.restype = ctypes.c_int
+    _lib.tcrg_roll_locked_inertial_basis.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(TcrgModel),
+        ctypes.c_double,
+        ctypes.POINTER(TcrgTerrain),
+        ctypes.POINTER(TcrgBaseState),
+        ctypes.POINTER(TcrgRollLockedState),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    _lib.tcrg_roll_locked_inertial_basis.restype = ctypes.c_int
+    _lib.tcrg_roll_locked_inverse_dynamics.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(TcrgModel),
+        ctypes.c_double,
+        ctypes.POINTER(TcrgTerrain),
+        ctypes.POINTER(TcrgBaseState),
+        ctypes.POINTER(TcrgRollLockedState),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    _lib.tcrg_roll_locked_inverse_dynamics.restype = ctypes.c_int
     _roll_locked_bound = True
 
 
@@ -697,6 +736,8 @@ class Context:
         （广播到整个预测区间）或长度为 num_steps 的序列；previous_torque 为上一拍实际
         施加的第一步力矩，τ_0 与它的差距计入变化率项。
         返回 (loss, gradient[num_steps, 4], final_state)。
+        parameter_gradient 的梯度顺序为 56 个原始参数按刚体分块：每刚体质量、质心 x、y、z、
+        惯量 xx、yy、zz、xy、xz、yz，随后 o1..o4 各 3 个分量，最后 d1..d4。
         """
         _bind_control_gradient()
         count = len(torques)
@@ -976,7 +1017,154 @@ class Context:
         gradient = np.ctypeslib.as_array(gradient_array).copy().reshape(count, 3)
         return loss_value.value, gradient, final_state
 
+
+    def roll_locked_inverse_dynamics(
+        self,
+        model: TcrgModel,
+        locked_angle: float,
+        terrain: TcrgTerrain,
+        base: TcrgBaseState,
+        state: TcrgRollLockedState,
+        qdd: Sequence[float],
+    ) -> List[float]:
+        """锁定 roll 轴三自由度模型的逆动力学：τ = M q̈ + D q̇ + b，长度 3。"""
+        _bind_roll_locked()
+        acceleration = (ctypes.c_double * 3)(*[float(value) for value in qdd])
+        values = (ctypes.c_double * 3)()
+        result = _lib.tcrg_roll_locked_inverse_dynamics(
+            self._context,
+            ctypes.byref(model),
+            ctypes.c_double(float(locked_angle)),
+            ctypes.byref(terrain),
+            ctypes.byref(base),
+            ctypes.byref(state),
+            acceleration,
+            values,
+        )
+        if result != 0:
+            raise _error()
+        return [values[joint] for joint in range(3)]
+
+    def roll_locked_parameter_gradient(
+        self,
+        model: TcrgModel,
+        locked_angle: float,
+        terrain: TcrgTerrain,
+        base: TcrgBaseState,
+        initial: TcrgRollLockedState,
+        torques: Sequence[Sequence[float]],
+        target_angle: Sequence[Sequence[float]] | None,
+        target_velocity: Sequence[Sequence[float]] | None,
+        angle_weights: Sequence[float],
+        velocity_weights: Sequence[float],
+        torque_weights: Sequence[float],
+        step: float,
+        refinement: int,
+    ):
+        """锁定 roll 轴三自由度模型：损失对原四自由度模型 56 个原始参数的梯度。
+
+        torques 形状为 (num_steps, 3)，关节顺序为大 yaw、小 yaw、pitch；
+        target_angle / target_velocity 形状为 (num_steps, 3)，为空表示零目标；
+        三个损失权重长度均为 3。返回 (loss, gradient[56], final_state)，梯度顺序与
+        parameter_gradient 的 56 个原始参数一致（按刚体分块）。
+        """
+        _bind_roll_locked()
+        count = len(torques)
+        if count == 0:
+            raise ValueError("torques 不能为空")
+        torque_array = (ctypes.c_double * (count * 3))(
+            *[float(value) for row in torques for value in row])
+        angle_array = None
+        velocity_array = None
+        if target_angle is not None:
+            values = [float(value) for row in target_angle for value in row]
+            if len(values) != count * 3:
+                raise ValueError("target_angle 的形状必须为 (num_steps, 3)")
+            angle_array = (ctypes.c_double * (count * 3))(*values)
+        if target_velocity is not None:
+            values = [float(value) for row in target_velocity for value in row]
+            if len(values) != count * 3:
+                raise ValueError("target_velocity 的形状必须为 (num_steps, 3)")
+            velocity_array = (ctypes.c_double * (count * 3))(*values)
+        loss_spec = TcrgLossSpec()
+        for joint, value in enumerate(_weights3(angle_weights, "angle_weights")):
+            loss_spec.angle_weights[joint] = value
+        for joint, value in enumerate(_weights3(velocity_weights, "velocity_weights")):
+            loss_spec.velocity_weights[joint] = value
+        for joint, value in enumerate(_weights3(torque_weights, "torque_weights")):
+            loss_spec.torque_weights[joint] = value
+        if angle_array is not None:
+            loss_spec.target_angle = ctypes.cast(angle_array,
+                                                 ctypes.POINTER(ctypes.c_double))
+        if velocity_array is not None:
+            loss_spec.target_velocity = ctypes.cast(velocity_array,
+                                                    ctypes.POINTER(ctypes.c_double))
+        if isinstance(base, TcrgBaseState):
+            base_array = (TcrgBaseState * count)(*[base] * count)
+        else:
+            base_values = list(base)
+            if len(base_values) != count:
+                raise ValueError("base 序列长度必须等于 num_steps")
+            base_array = (TcrgBaseState * count)(*base_values)
+        gradient_array = (ctypes.c_double * 56)()
+        loss_value = ctypes.c_double()
+        final_state = TcrgRollLockedState()
+        result = _lib.tcrg_roll_locked_parameter_gradient(
+            self._context,
+            ctypes.byref(model),
+            ctypes.c_double(float(locked_angle)),
+            ctypes.byref(terrain),
+            base_array,
+            ctypes.byref(initial),
+            torque_array,
+            ctypes.c_size_t(count),
+            ctypes.c_double(float(step)),
+            ctypes.c_int(int(refinement)),
+            ctypes.byref(loss_spec),
+            ctypes.byref(loss_value),
+            ctypes.byref(final_state),
+            gradient_array,
+        )
+        if result != 0:
+            raise _error()
+        return loss_value.value, [gradient_array[i] for i in range(56)], final_state
+
+    def roll_locked_inertial_basis(
+        self,
+        model: TcrgModel,
+        locked_angle: float,
+        terrain: TcrgTerrain,
+        base: TcrgBaseState,
+        state: TcrgRollLockedState,
+        qdd: Sequence[float],
+    ) -> List[List[float]]:
+        """锁定 roll 轴三自由度模型的惯性基，形状 (44, 3)。
+
+        basis[k][joint] = ∂τ_joint / ∂p_k，p 为原四自由度模型的 44 个空间惯性基参数：
+        4 个刚体各 10 个（质量、一阶矩 3 个分量、绕本体系原点的空间惯量 6 个分量，
+        顺序 xx、yy、zz、xy、xz、yz），其后为 4 个粘性阻尼；几何（关节安装偏置）取
+        当前模型的值。qdd 为三个关节的角加速度。
+        """
+        _bind_roll_locked()
+        acceleration = (ctypes.c_double * 3)(*[float(value) for value in qdd])
+        values = (ctypes.c_double * (44 * 3))()
+        result = _lib.tcrg_roll_locked_inertial_basis(
+            self._context,
+            ctypes.byref(model),
+            ctypes.c_double(float(locked_angle)),
+            ctypes.byref(terrain),
+            ctypes.byref(base),
+            ctypes.byref(state),
+            acceleration,
+            values,
+        )
+        if result != 0:
+            raise _error()
+        return [[values[parameter * 3 + joint] for joint in range(3)]
+                for parameter in range(44)]
+
 class MpcSolver:
+
     """C++ 端滚动时域 MPC 求解器的 Python 包装。
 
     每个控制拍调用 tcrg_mpc_solve：输入当前状态、地形、底盘状态与未来 horizon 步目标角度，
