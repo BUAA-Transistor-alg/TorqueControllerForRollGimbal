@@ -15,7 +15,7 @@
 //
 // 底盘姿态倾斜滤波（PoseTracker）：
 //   * 只对坡面旋转 R_G(λ, γ) 做低通滤波：最小旋转族 {R_G(λ, γ)} 与底盘法向方向一一对应，
-//     因此对法向方向做球面测地线插值再重建 R_G，滤波结果仍属于该族；不直接滤 λ、γ 数值，
+//     因此对法向方向做球面测地线插值再重建 R_G，滤波结果仍属于该族；不直接对 λ、γ 数值滤波，
 //     γ 的整圈跳变与 λ 的范围都不会造成不连续。底盘绕自身 yaw 轴的旋转 Rz(ψ) 不做任何滤波，
 //     ψ 直接取原始测量值。效果是稳定底盘 yaw 旋转轴的朝向（法向 n），yaw 旋转角度保持原始测量。
 //   * 滤波结果不能直接与原始关节角组合出原始 IMU 姿态，因此每帧求解一组修改后的关节角
@@ -84,11 +84,11 @@ public:
     // 清除滤波状态与 yaw 连续量状态，保留倾斜时间常数与 roll 固定配置
     void reset();
 
-    // 倾斜滤波时间常数（秒），必须为有限正值，否则抛 std::invalid_argument
+    // 倾斜滤波时间常数（秒），必须为有限正值，否则抛出 std::invalid_argument
     void set_tilt_time_constant(double seconds);
     double tilt_time_constant() const { return tilt_time_constant_; }
 
-    // roll 固定模式：指定固定的 roll 轴角度（rad），必须为有限值，否则抛 std::invalid_argument
+    // roll 固定模式：指定固定的 roll 轴角度（rad），必须为有限值，否则抛出 std::invalid_argument
     void set_locked_roll(double angle);
     void clear_locked_roll();
     bool roll_locked() const { return roll_locked_; }

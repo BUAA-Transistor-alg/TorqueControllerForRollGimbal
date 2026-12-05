@@ -151,7 +151,7 @@ math::Matrix3d filter_ground(const math::Matrix3d& previous, const math::Matrix3
     return ground_from_normal(interpolated * (1.0 / norm));
 }
 
-// 把底盘旋转拆成 R_G(λ, γ) Rz(ψ)
+// 把底盘旋转分解为 R_G(λ, γ) Rz(ψ)
 void decompose_chassis(const math::Matrix3d& rotation, double& slope_angle,
                        double& slope_direction, double& yaw) {
     const math::Vector3d normal = column(rotation, 2);

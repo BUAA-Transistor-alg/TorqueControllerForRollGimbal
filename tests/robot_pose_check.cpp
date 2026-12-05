@@ -548,7 +548,7 @@ double max_difference(const Mat3& lhs, const Mat3& rhs) {
     return worst;
 }
 
-// 检查 6：坡度阶跃下倾斜低通滤波的响应，以及滤波后姿态与修改后关节角的正推一致性
+// 检查 6：坡度阶跃下倾斜低通滤波的响应，以及滤波后姿态与修改后关节角的正运动学一致性
 bool check_tilt_filter_step() {
     const double joint_angle[4] = {0.2, -0.15, 0.05, -0.2};
     const double slope_direction = 0.2;
