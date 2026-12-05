@@ -13,17 +13,17 @@ extern "C" {
 typedef struct TcrgRobot TcrgRobot;
 
 // 一帧实车观测：关节状态、实际控制力矩、底盘位姿与时间戳。
-// 底盘姿态经过倾斜旋转低通滤波；angle 是修改后的关节角，与滤波后的底盘姿态正推出
-// 的 IMU 姿态和原始 IMU 姿态在浮点精度内一致。
+// 底盘姿态经过倾斜旋转低通滤波与 yaw 角 EKF 滤波；angle 是修改后的关节角，与滤波后的
+// 底盘姿态正推出的 IMU 姿态和原始 IMU 姿态在浮点精度内一致。
 typedef struct TcrgRobotObservation {
     double angle[4];                // 修改后的大 yaw、roll、小 yaw、pitch，rad
     double velocity[4];             // rad/s
     double torque[4];               // 电控实际使用的控制力矩，N·m
     double slope_angle;             // λ，rad
     double slope_direction;         // γ，rad
-    double base_yaw;                // ψ，多圈连续，rad
-    double base_yaw_rate;           // ψ̇，rad/s
-    double base_yaw_acceleration;   // ψ̈，rad/s²，首帧为 0
+    double base_yaw;                // 滤波后的 ψ，多圈连续，rad
+    double base_yaw_rate;           // ψ̇，由原始测量反解，rad/s
+    double base_yaw_acceleration;   // ψ̈，由原始测量反解，rad/s²，首帧为 0
     double base_acceleration[3];    // 底盘参考点线加速度，暂置为 0
     double server_time;             // 服务端快照时间戳，steady_clock 秒
     double mcu_age;                 // 读取时刻距上一次电控包的时间，s
@@ -36,11 +36,14 @@ TcrgRobot* tcrg_robot_ipc_create(const char* shm_name, double sample_timeout);
 void tcrg_robot_ipc_destroy(TcrgRobot* robot);
 
 // 清除反解的连续量状态，下一次 update 重新开始解卷绕与角加速度差分；
-// 保留倾斜滤波时间常数与 roll 固定配置
+// 保留倾斜滤波时间常数、yaw 滤波时间常数与 roll 固定配置
 void tcrg_robot_ipc_reset(TcrgRobot* robot);
 
 // 设置底盘倾斜旋转低通滤波的时间常数（秒），必须为有限正值；失败返回非 0
 int tcrg_robot_ipc_set_tilt_time_constant(TcrgRobot* robot, double seconds);
+
+// 设置底盘 yaw 角 EKF 滤波的时间常数（秒），必须为有限正值；失败返回非 0
+int tcrg_robot_ipc_set_yaw_time_constant(TcrgRobot* robot, double seconds);
 
 // 开启 roll 固定模式并指定固定角度（rad）：该关节角不参与一致性吸收，输出等于指定值
 int tcrg_robot_ipc_set_roll_lock(TcrgRobot* robot, double roll_angle);

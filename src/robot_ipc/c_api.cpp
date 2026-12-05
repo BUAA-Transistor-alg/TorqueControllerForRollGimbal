@@ -153,6 +153,20 @@ int tcrg_robot_ipc_set_tilt_time_constant(TcrgRobot* robot, double seconds) {
     }
 }
 
+int tcrg_robot_ipc_set_yaw_time_constant(TcrgRobot* robot, double seconds) {
+    if (robot == nullptr) {
+        set_error("参数为空");
+        return 1;
+    }
+    try {
+        robot->tracker.set_yaw_time_constant(seconds);
+        return 0;
+    } catch (const std::exception& error) {
+        set_error(error.what());
+        return 2;
+    }
+}
+
 int tcrg_robot_ipc_set_roll_lock(TcrgRobot* robot, double roll_angle) {
     if (robot == nullptr) {
         set_error("参数为空");

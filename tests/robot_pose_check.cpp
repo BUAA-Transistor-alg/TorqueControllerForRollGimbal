@@ -1,5 +1,5 @@
 // 校验：chassis_pose.hpp 的 ZXY 欧拉角换算、底盘姿态反解、yaw 连续量、yaw 角速度与角加速度，
-// 以及倾斜旋转低通滤波、关节角吸收、roll 固定模式下的严格一致性。
+// 倾斜旋转低通滤波、yaw 角 EKF 滤波、关节角吸收、roll 固定模式下的严格一致性。
 //
 // IMU 输入全部由本文件手写的旋转矩阵独立构造：R_4 = R_0 Rz(q1) Ry(q2) Rz(q3) Rx(q4)，
 // R_0 = Rz(gamma) Ry(lambda) Rz(-gamma) Rz(psi)，与 DYNAMICS.md 第 3、6 节一致。
@@ -646,8 +646,8 @@ bool check_tilt_filter_step() {
     return true;
 }
 
-// 检查 7：yaw 旋转不经过滤波，坡度不变时关节角也不需要修改
-bool check_yaw_passthrough() {
+// 检查 7：匀速 yaw 旋转下 EKF 准确跟踪，坡度不变时关节角也不需要修改
+bool check_yaw_constant_rate_tracking() {
     const double joint_angle[4] = {0.3, 0.2, -0.4, 0.1};
     const double slope_angle = 0.15;
     const double slope_direction = 0.5;
@@ -669,7 +669,7 @@ bool check_yaw_passthrough() {
         const Chain chain = build_chain(slope_angle, slope_direction, true_yaw, joint_angle);
         ImuMeasurement imu;
         if (!fill_imu_angles(chain.head, imu)) {
-            printf("[失败] yaw 直通：IMU 欧拉角构造退化\n");
+            printf("[失败] 匀速 yaw 跟踪：IMU 欧拉角构造退化\n");
             return false;
         }
         const Vector3d omega = chain.normal * yaw_rate;
@@ -698,7 +698,7 @@ bool check_yaw_passthrough() {
         previous = solution.pose.yaw;
     }
     if (worst_consistency > 1.0e-12 || worst_yaw > 1.0e-9 || worst_joint > 1.0e-9) {
-        printf("[失败] yaw 直通：一致性 %.3e，yaw 偏差 %.3e，关节改动 %.3e\n",
+        printf("[失败] 匀速 yaw 跟踪：一致性 %.3e，yaw 偏差 %.3e，关节改动 %.3e\n",
                worst_consistency, worst_yaw, worst_joint);
         return false;
     }
@@ -710,7 +710,6 @@ bool check_consistency_random() {
     std::mt19937 rng(20261203u);
     std::uniform_real_distribution<double> unit(-1.0, 1.0);
     double worst_consistency = 0.0;
-    double worst_yaw = 0.0;
     for (int trial = 0; trial < 10; ++trial) {
         const double joint_angle[4] = {3.0 * unit(rng), -0.2 + 0.2 * unit(rng),
                                        0.3 * unit(rng), -0.15 + 0.1 * unit(rng)};
@@ -739,16 +738,10 @@ bool check_consistency_random() {
                                                            wrap_angle(solution.pose.yaw)),
                                             chain_matrix(solution.joints.angle));
             worst_consistency = std::max(worst_consistency, max_difference(predicted, chain.head));
-            worst_yaw = std::max(worst_yaw,
-                                 std::fabs(wrap_angle(solution.pose.yaw - yaw)));
         }
     }
     if (worst_consistency > 1.0e-12) {
         printf("[失败] 随机姿态一致性：%.3e\n", worst_consistency);
-        return false;
-    }
-    if (worst_yaw > 1.0e-6) {
-        printf("[失败] 随机姿态 yaw 未被完整保留：%.3e\n", worst_yaw);
         return false;
     }
     return true;
@@ -887,12 +880,17 @@ bool check_tilt_noise_rejection() {
     return true;
 }
 
-// 检查 11：倾斜时间常数与 roll 固定配置的合法性校验、reset 保留配置
+// 检查 11：倾斜与 yaw 时间常数、roll 固定配置的合法性校验，reset 保留配置
 bool check_tracker_configuration() {
     PoseTracker tracker;
     if (tracker.tilt_time_constant() != 1.0) {
         printf("[失败] 倾斜时间常数的默认值不是 1.0 s，实际 %.6f\n",
                tracker.tilt_time_constant());
+        return false;
+    }
+    if (tracker.yaw_time_constant() != 0.2) {
+        printf("[失败] yaw 时间常数的默认值不是 0.2 s，实际 %.6f\n",
+               tracker.yaw_time_constant());
         return false;
     }
     bool threw = false;
@@ -925,11 +923,43 @@ bool check_tracker_configuration() {
         printf("[失败] 非有限的固定 roll 角未被拒绝\n");
         return false;
     }
+    threw = false;
+    try {
+        tracker.set_yaw_time_constant(0.0);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    if (!threw) {
+        printf("[失败] yaw 时间常数 0 未被拒绝\n");
+        return false;
+    }
+    threw = false;
+    try {
+        tracker.set_yaw_time_constant(-1.0);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    if (!threw) {
+        printf("[失败] 负 yaw 时间常数未被拒绝\n");
+        return false;
+    }
+    threw = false;
+    try {
+        tracker.set_yaw_time_constant(std::nan(""));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    if (!threw) {
+        printf("[失败] 非有限的 yaw 时间常数未被拒绝\n");
+        return false;
+    }
     tracker.set_tilt_time_constant(2.0);
+    tracker.set_yaw_time_constant(0.5);
     tracker.set_locked_roll(-0.1);
     tracker.reset();
-    if (!tracker.roll_locked() || tracker.tilt_time_constant() != 2.0) {
-        printf("[失败] reset 没有保留倾斜时间常数或 roll 固定配置\n");
+    if (!tracker.roll_locked() || tracker.tilt_time_constant() != 2.0 ||
+        tracker.yaw_time_constant() != 0.5) {
+        printf("[失败] reset 没有保留倾斜时间常数、yaw 时间常数或 roll 固定配置\n");
         return false;
     }
     const double joint_angle[4] = {0.1, 0.5, -0.2, 0.1};
@@ -1006,6 +1036,121 @@ bool check_direction_change_yaw() {
     return true;
 }
 
+// 检查 13：底盘 yaw 角 EKF 抑制关节角量测噪声，且一致性保持
+bool check_yaw_filter_smoothing() {
+    const double joint_angle[4] = {0.3, -0.2, 0.1, -0.15};
+    const double slope_angle = 0.1;
+    const double slope_direction = 0.4;
+    const double yaw = 0.7;
+    const double noise = 0.01;
+
+    PoseTracker tracker;
+    tracker.set_yaw_time_constant(0.2);
+    tracker.reset();
+
+    double raw_square = 0.0;
+    double filtered_square = 0.0;
+    int count = 0;
+    double worst_consistency = 0.0;
+    for (int frame = 0; frame < 800; ++frame) {
+        const Chain chain = build_chain(slope_angle, slope_direction, yaw, joint_angle);
+        ImuMeasurement imu;
+        if (!fill_imu_angles(chain.head, imu)) {
+            printf("[失败] yaw 滤波平滑：IMU 欧拉角构造退化\n");
+            return false;
+        }
+        JointMeasurement measured;
+        for (int joint = 0; joint < 4; ++joint) {
+            measured.angle[joint] = joint_angle[joint];
+        }
+        measured.angle[0] += (frame % 2 == 0) ? noise : -noise;
+        const ChassisPose raw_pose = tcrg::robot::solve_chassis_pose(imu, measured);
+        const PoseSolution solution = tracker.update(imu, measured, 0.01);
+        const Mat3 predicted = multiply(chassis_matrix(solution.pose.slope_angle,
+                                                       solution.pose.slope_direction,
+                                                       wrap_angle(solution.pose.yaw)),
+                                        chain_matrix(solution.joints.angle));
+        worst_consistency = std::max(worst_consistency, max_difference(predicted, chain.head));
+        if (frame >= 100) {
+            const double raw_error = wrap_angle(raw_pose.yaw - yaw);
+            const double filtered_error = wrap_angle(solution.pose.yaw - yaw);
+            raw_square += raw_error * raw_error;
+            filtered_square += filtered_error * filtered_error;
+            ++count;
+        }
+    }
+    const double raw_rms = std::sqrt(raw_square / count);
+    const double filtered_rms = std::sqrt(filtered_square / count);
+    if (worst_consistency > 1.0e-12) {
+        printf("[失败] yaw 滤波平滑：一致性 %.3e\n", worst_consistency);
+        return false;
+    }
+    if (!(filtered_rms < 0.5 * raw_rms) || !(raw_rms > 0.5 * noise)) {
+        printf("[失败] yaw 滤波平滑：原始误差 %.3e，滤波后误差 %.3e\n", raw_rms,
+               filtered_rms);
+        return false;
+    }
+    return true;
+}
+
+// 检查 14：yaw 角接近 ±π 且量测有噪声时，EKF 的新息环绕与输出连续性
+bool check_yaw_filter_wrap_noise() {
+    const double joint_angle[4] = {0.3, -0.2, 0.1, -0.15};
+    const double slope_angle = 0.1;
+    const double slope_direction = 0.4;
+    const double yaw = 3.1;
+    const double noise = 0.05;
+
+    PoseTracker tracker;
+    tracker.set_yaw_time_constant(0.2);
+    tracker.reset();
+
+    double worst_consistency = 0.0;
+    double worst_error = 0.0;
+    double worst_increment = 0.0;
+    double previous = 0.0;
+    bool saw_wrap = false;
+    for (int frame = 0; frame < 500; ++frame) {
+        const Chain chain = build_chain(slope_angle, slope_direction, yaw, joint_angle);
+        ImuMeasurement imu;
+        if (!fill_imu_angles(chain.head, imu)) {
+            printf("[失败] yaw 环绕：IMU 欧拉角构造退化\n");
+            return false;
+        }
+        JointMeasurement measured;
+        for (int joint = 0; joint < 4; ++joint) {
+            measured.angle[joint] = joint_angle[joint];
+        }
+        measured.angle[0] += (frame % 2 == 0) ? noise : -noise;
+        const ChassisPose raw_pose = tcrg::robot::solve_chassis_pose(imu, measured);
+        if (raw_pose.yaw < 0.0) {
+            saw_wrap = true;
+        }
+        const PoseSolution solution = tracker.update(imu, measured, 0.01);
+        const Mat3 predicted = multiply(chassis_matrix(solution.pose.slope_angle,
+                                                       solution.pose.slope_direction,
+                                                       wrap_angle(solution.pose.yaw)),
+                                        chain_matrix(solution.joints.angle));
+        worst_consistency = std::max(worst_consistency, max_difference(predicted, chain.head));
+        worst_error = std::max(worst_error, std::fabs(wrap_angle(solution.pose.yaw - yaw)));
+        if (frame > 0) {
+            worst_increment = std::max(worst_increment,
+                                       std::fabs(solution.pose.yaw - previous));
+        }
+        previous = solution.pose.yaw;
+    }
+    if (!saw_wrap) {
+        printf("[失败] yaw 环绕：测试序列没有产生原始 yaw 角的整圈跳变\n");
+        return false;
+    }
+    if (worst_consistency > 1.0e-12 || worst_error > 0.1 || worst_increment > 0.1) {
+        printf("[失败] yaw 环绕：一致性 %.3e，yaw 偏差 %.3e，相邻帧增量 %.3e\n",
+               worst_consistency, worst_error, worst_increment);
+        return false;
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
@@ -1031,7 +1176,7 @@ int main() {
     if (!check_tilt_filter_step()) {
         ok = false;
     }
-    if (!check_yaw_passthrough()) {
+    if (!check_yaw_constant_rate_tracking()) {
         ok = false;
     }
     if (!check_consistency_random()) {
@@ -1047,6 +1192,12 @@ int main() {
         ok = false;
     }
     if (!check_direction_change_yaw()) {
+        ok = false;
+    }
+    if (!check_yaw_filter_smoothing()) {
+        ok = false;
+    }
+    if (!check_yaw_filter_wrap_noise()) {
         ok = false;
     }
     if (!ok) {

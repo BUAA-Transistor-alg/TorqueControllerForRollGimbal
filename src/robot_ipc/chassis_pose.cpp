@@ -12,6 +12,15 @@ namespace {
 constexpr double kPi = 3.14159265358979323846;
 constexpr double kTwoPi = 2.0 * kPi;
 
+// yaw 角 EKF 的量测噪声标准差（rad），只影响协方差尺度；滤波强度由 yaw 时间常数决定
+constexpr double kYawMeasurementStdDev = 0.01;
+// yaw 角 EKF 初始 yaw 角速度标准差（rad/s）
+constexpr double kYawInitialRateStdDev = 0.2;
+
+double wrap_angle(double angle) {
+    return std::atan2(std::sin(angle), std::cos(angle));
+}
+
 math::Matrix3d rotation_x(double angle) {
     const double cosine = std::cos(angle);
     const double sine = std::sin(angle);
@@ -509,6 +518,12 @@ void PoseTracker::reset() {
     yaw_turn_ = 0.0;
     last_yaw_ = 0.0;
     last_yaw_rate_ = 0.0;
+    yaw_state_initialized_ = false;
+    yaw_angle_ = 0.0;
+    yaw_rate_ = 0.0;
+    yaw_covariance00_ = 0.0;
+    yaw_covariance01_ = 0.0;
+    yaw_covariance11_ = 0.0;
 }
 
 void PoseTracker::set_tilt_time_constant(double seconds) {
@@ -516,6 +531,13 @@ void PoseTracker::set_tilt_time_constant(double seconds) {
         throw std::invalid_argument("倾斜滤波时间常数必须是有限正值");
     }
     tilt_time_constant_ = seconds;
+}
+
+void PoseTracker::set_yaw_time_constant(double seconds) {
+    if (!std::isfinite(seconds) || !(seconds > 0.0)) {
+        throw std::invalid_argument("yaw 滤波时间常数必须是有限正值");
+    }
+    yaw_time_constant_ = seconds;
 }
 
 void PoseTracker::set_locked_roll(double angle) {
@@ -546,7 +568,49 @@ PoseSolution PoseTracker::update(const ImuMeasurement& imu, const JointMeasureme
         filtered_ground_ = filter_ground(filtered_ground_, observed_ground, alpha);
     }
 
-    const math::Matrix3d filtered_chassis = filtered_ground_ * rotation_z(raw.yaw);
+    // yaw 角 EKF：状态 [yaw_angle_, yaw_rate_]，匀角速度模型，量测取原始反解的 yaw 角
+    const double dt = (std::isfinite(elapsed) && elapsed > 0.0) ? elapsed : 0.0;
+    if (!yaw_state_initialized_) {
+        yaw_state_initialized_ = true;
+        yaw_angle_ = raw.yaw;
+        yaw_rate_ = raw.yaw_rate;
+        yaw_covariance00_ = kYawMeasurementStdDev * kYawMeasurementStdDev;
+        yaw_covariance01_ = 0.0;
+        yaw_covariance11_ = kYawInitialRateStdDev * kYawInitialRateStdDev;
+    } else {
+        if (dt > 0.0) {
+            yaw_angle_ += yaw_rate_ * dt;
+            const double process =
+                kYawMeasurementStdDev * kYawMeasurementStdDev * dt /
+                std::pow(yaw_time_constant_, 4.0);
+            const double process00 = process * dt * dt * dt / 3.0;
+            const double process01 = process * dt * dt / 2.0;
+            const double process11 = process * dt;
+            const double covariance00 =
+                yaw_covariance00_ + 2.0 * dt * yaw_covariance01_ +
+                dt * dt * yaw_covariance11_ + process00;
+            const double covariance01 =
+                yaw_covariance01_ + dt * yaw_covariance11_ + process01;
+            const double covariance11 = yaw_covariance11_ + process11;
+            yaw_covariance00_ = covariance00;
+            yaw_covariance01_ = covariance01;
+            yaw_covariance11_ = covariance11;
+        }
+        const double innovation = wrap_angle(raw.yaw - yaw_angle_);
+        const double variance = yaw_covariance00_ + kYawMeasurementStdDev * kYawMeasurementStdDev;
+        const double gain_angle = yaw_covariance00_ / variance;
+        const double gain_rate = yaw_covariance01_ / variance;
+        yaw_angle_ += gain_angle * innovation;
+        yaw_rate_ += gain_rate * innovation;
+        const double covariance00 = (1.0 - gain_angle) * yaw_covariance00_;
+        const double covariance01 = (1.0 - gain_angle) * yaw_covariance01_;
+        const double covariance11 = yaw_covariance11_ - gain_rate * yaw_covariance01_;
+        yaw_covariance00_ = std::max(covariance00, 0.0);
+        yaw_covariance01_ = covariance01;
+        yaw_covariance11_ = std::max(covariance11, 0.0);
+    }
+
+    const math::Matrix3d filtered_chassis = filtered_ground_ * rotation_z(yaw_angle_);
     const math::Matrix3d target = math::transpose(filtered_chassis) * imu_rotation;
     const AbsorptionResult absorption =
         absorb_angles(target, joints.angle, roll_locked_, locked_roll_);

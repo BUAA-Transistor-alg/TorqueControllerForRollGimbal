@@ -67,7 +67,7 @@ bool check_absent_server() {
     return ok;
 }
 
-// 检查 3：倾斜滤波时间常数与 roll 固定配置接口的参数校验
+// 检查 3：倾斜时间常数、yaw 时间常数与 roll 固定配置接口的参数校验
 bool check_solver_configuration() {
     bool ok = true;
     TcrgRobot* robot = tcrg_robot_ipc_create("/tcrg_robot_ipc_check_config", kSampleTimeout);
@@ -92,6 +92,22 @@ bool check_solver_configuration() {
         printf("[失败] 非有限的倾斜时间常数被接受\n");
         ok = false;
     }
+    if (tcrg_robot_ipc_set_yaw_time_constant(robot, 0.2) != 0) {
+        printf("[失败] 合法的 yaw 时间常数被拒绝：%s\n", tcrg_robot_ipc_last_error());
+        ok = false;
+    }
+    if (tcrg_robot_ipc_set_yaw_time_constant(robot, 0.0) == 0) {
+        printf("[失败] yaw 时间常数 0 被接受\n");
+        ok = false;
+    }
+    if (tcrg_robot_ipc_set_yaw_time_constant(robot, -1.0) == 0) {
+        printf("[失败] 负 yaw 时间常数被接受\n");
+        ok = false;
+    }
+    if (tcrg_robot_ipc_set_yaw_time_constant(robot, std::nan("")) == 0) {
+        printf("[失败] 非有限的 yaw 时间常数被接受\n");
+        ok = false;
+    }
     if (tcrg_robot_ipc_set_roll_lock(robot, -0.2) != 0) {
         printf("[失败] 合法的固定 roll 角被拒绝：%s\n", tcrg_robot_ipc_last_error());
         ok = false;
@@ -106,6 +122,10 @@ bool check_solver_configuration() {
     }
     if (tcrg_robot_ipc_set_tilt_time_constant(nullptr, 0.2) != 1) {
         printf("[失败] 空句柄的倾斜时间常数接口没有返回参数错误\n");
+        ok = false;
+    }
+    if (tcrg_robot_ipc_set_yaw_time_constant(nullptr, 0.2) != 1) {
+        printf("[失败] 空句柄的 yaw 时间常数接口没有返回参数错误\n");
         ok = false;
     }
     if (tcrg_robot_ipc_set_roll_lock(nullptr, 0.0) != 1) {

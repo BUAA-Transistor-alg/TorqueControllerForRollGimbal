@@ -70,6 +70,8 @@ _lib.tcrg_robot_ipc_write_torque.argtypes = [ctypes.c_void_p,
 _lib.tcrg_robot_ipc_write_torque.restype = ctypes.c_int
 _lib.tcrg_robot_ipc_set_tilt_time_constant.argtypes = [ctypes.c_void_p, ctypes.c_double]
 _lib.tcrg_robot_ipc_set_tilt_time_constant.restype = ctypes.c_int
+_lib.tcrg_robot_ipc_set_yaw_time_constant.argtypes = [ctypes.c_void_p, ctypes.c_double]
+_lib.tcrg_robot_ipc_set_yaw_time_constant.restype = ctypes.c_int
 _lib.tcrg_robot_ipc_set_roll_lock.argtypes = [ctypes.c_void_p, ctypes.c_double]
 _lib.tcrg_robot_ipc_set_roll_lock.restype = ctypes.c_int
 _lib.tcrg_robot_ipc_clear_roll_lock.argtypes = [ctypes.c_void_p]
@@ -108,6 +110,13 @@ class Robot:
         """设置底盘倾斜旋转低通滤波的时间常数（秒），必须为有限正值。"""
         result = _lib.tcrg_robot_ipc_set_tilt_time_constant(self._require(),
                                                              ctypes.c_double(float(seconds)))
+        if result != 0:
+            raise _error()
+
+    def set_yaw_time_constant(self, seconds: float) -> None:
+        """设置底盘 yaw 角 EKF 滤波的时间常数（秒），必须为有限正值。"""
+        result = _lib.tcrg_robot_ipc_set_yaw_time_constant(self._require(),
+                                                           ctypes.c_double(float(seconds)))
         if result != 0:
             raise _error()
 
