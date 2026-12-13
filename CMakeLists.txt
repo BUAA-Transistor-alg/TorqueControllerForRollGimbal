@@ -133,7 +133,8 @@ if(GIMBAL_DYNAMICS_BUILD_ROBOT_IPC)
     add_library(robot_ipc_c SHARED
         src/robot_ipc/c_api.cpp
         src/robot_ipc/chassis_pose.cpp
-        src/robot_ipc/robot_client.cpp)
+        src/robot_ipc/robot_client.cpp
+        src/robot_ipc/roll_torque.cpp)
     target_include_directories(robot_ipc_c PUBLIC include)
     target_link_libraries(robot_ipc_c PRIVATE ipc_client Threads::Threads)
     target_compile_options(robot_ipc_c PRIVATE -Wall -Wextra)

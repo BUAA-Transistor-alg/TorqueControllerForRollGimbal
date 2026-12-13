@@ -5,7 +5,7 @@
 yaw 时间常数可通过 robot.set_yaw_time_constant 设置；yaw 角速度与角加速度仍由原始测量
 反解。滤波后的底盘姿态与原始 IMU 姿态之间的失配由修改后的关节角吸收，
 observation["angle"] 是修改后的角度，与底盘姿态正推出的头部姿态和 IMU 姿态在浮点
-精度内一致。roll 固定模式可通过 robot.set_roll_lock 指定固定角度。
+精度内一致。roll 固定模式可通过 robot.set_roll_lock 指定固定角度，并屏蔽写入的 roll 力矩。
 底盘参考点的位置、速度与线加速度暂时为 0，导航数据坐标定义不同，换算之后实现。
 reset 返回实测值，实车不能设置位姿。
 

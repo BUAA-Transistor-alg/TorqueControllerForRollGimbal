@@ -45,16 +45,17 @@ int tcrg_robot_ipc_set_tilt_time_constant(TcrgRobot* robot, double seconds);
 // 设置底盘 yaw 角 EKF 滤波的时间常数（秒），必须为有限正值；失败返回非 0
 int tcrg_robot_ipc_set_yaw_time_constant(TcrgRobot* robot, double seconds);
 
-// 开启 roll 固定模式并指定固定角度（rad）：该关节角不参与一致性吸收，输出等于指定值
+// 开启 roll 固定模式并指定固定角度（rad）：该关节角不参与一致性吸收，输出等于指定值；
+// 之后 tcrg_robot_ipc_write_torque 把 roll 力矩分量置零，直到关闭该模式
 int tcrg_robot_ipc_set_roll_lock(TcrgRobot* robot, double roll_angle);
 
-// 关闭 roll 固定模式
+// 关闭 roll 固定模式，恢复 roll 力矩分量写入
 int tcrg_robot_ipc_clear_roll_lock(TcrgRobot* robot);
 
 // 读取一帧观测并反解；服务端未就绪、数据超时或包含非有限值时返回非 0
 int tcrg_robot_ipc_update(TcrgRobot* robot, TcrgRobotObservation* observation);
 
-// 写入四个轴的纯力矩控制；其余字段回写最近一次读到的快照值
+// 写入四个轴的纯力矩控制；roll 固定模式下 roll 分量被置零；其余字段回写最近一次读到的快照值
 int tcrg_robot_ipc_write_torque(TcrgRobot* robot, const double torque[4]);
 
 // 最近一次失败的说明

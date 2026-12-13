@@ -1,11 +1,12 @@
 // 校验：robot_ipc.h 在共享内存名字非法与服务端缺席时的失败路径、句柄生命周期，
-// 以及倾斜滤波时间常数与 roll 固定配置接口的参数校验。
+// 倾斜滤波时间常数与 roll 固定配置接口的参数校验，以及 roll 固定模式下的力矩屏蔽。
 //
 // 程序不依赖本机是否运行串口通信服务端：用到的共享内存名字永不创建。
 #include <cmath>
 #include <cstdio>
 
 #include "robot_ipc/robot_ipc.h"
+#include "robot_ipc/roll_torque.hpp"
 
 namespace {
 
@@ -140,6 +141,33 @@ bool check_solver_configuration() {
     return ok;
 }
 
+// 检查 4：roll 固定模式下的力矩屏蔽，其余分量与关闭模式后的写入保持不变
+bool check_roll_torque_mask() {
+    bool ok = true;
+    double torque[4] = {1.0, 2.0, 3.0, 4.0};
+    tcrg::robot::mask_locked_roll_torque(torque, false);
+    if (torque[1] != 2.0) {
+        printf("[失败] roll 未固定时力矩被改动：roll = %.3f，期望 2.000\n", torque[1]);
+        ok = false;
+    }
+    tcrg::robot::mask_locked_roll_torque(torque, true);
+    const double expected[4] = {1.0, 0.0, 3.0, 4.0};
+    for (int index = 0; index < 4; ++index) {
+        if (torque[index] != expected[index]) {
+            printf("[失败] roll 固定后的力矩屏蔽：第 %d 个分量 %.3f，期望 %.3f\n",
+                   index, torque[index], expected[index]);
+            ok = false;
+        }
+    }
+    double nan_torque[4] = {0.1, std::nan(""), 0.2, 0.3};
+    tcrg::robot::mask_locked_roll_torque(nan_torque, true);
+    if (nan_torque[1] != 0.0) {
+        printf("[失败] roll 固定时非有限 roll 分量未被置零\n");
+        ok = false;
+    }
+    return ok;
+}
+
 }  // namespace
 
 int main() {
@@ -154,6 +182,9 @@ int main() {
         ok = false;
     }
     if (!check_solver_configuration()) {
+        ok = false;
+    }
+    if (!check_roll_torque_mask()) {
         ok = false;
     }
     if (!ok) {

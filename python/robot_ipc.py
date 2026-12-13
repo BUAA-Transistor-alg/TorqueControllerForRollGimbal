@@ -121,14 +121,15 @@ class Robot:
             raise _error()
 
     def set_roll_lock(self, roll_angle: float) -> None:
-        """开启 roll 固定模式并指定固定角度（rad），该关节角不参与一致性吸收。"""
+        """开启 roll 固定模式并指定固定角度（rad），该关节角不参与一致性吸收；
+        之后写入的 roll 力矩被置零，直到调用 clear_roll_lock。"""
         result = _lib.tcrg_robot_ipc_set_roll_lock(self._require(),
                                                     ctypes.c_double(float(roll_angle)))
         if result != 0:
             raise _error()
 
     def clear_roll_lock(self) -> None:
-        """关闭 roll 固定模式。"""
+        """关闭 roll 固定模式，恢复 roll 力矩写入。"""
         result = _lib.tcrg_robot_ipc_clear_roll_lock(self._require())
         if result != 0:
             raise _error()
@@ -145,7 +146,8 @@ class Robot:
         return observation
 
     def write_torque(self, torque) -> None:
-        """写入四个轴的纯力矩控制，torque 为长度 4 的可迭代对象。"""
+        """写入四个轴的纯力矩控制，torque 为长度 4 的可迭代对象；
+        roll 固定模式下 roll 分量在写入前被置零。"""
         values = [float(value) for value in torque]
         if len(values) != 4:
             raise ValueError("torque 长度必须为 4")

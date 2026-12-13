@@ -6,6 +6,7 @@
 #include <string>
 
 #include "robot_client.hpp"
+#include "robot_ipc/roll_torque.hpp"
 
 namespace {
 
@@ -199,7 +200,10 @@ int tcrg_robot_ipc_write_torque(TcrgRobot* robot, const double torque[4]) {
         set_error("力矩包含非有限值");
         return 2;
     }
-    if (!robot->client.write_torque(torque)) {
+    // roll 固定模式下 roll 电机不承担保持任务，写入之前统一置零，避免给锁紧机构加载
+    double masked[4] = {torque[0], torque[1], torque[2], torque[3]};
+    tcrg::robot::mask_locked_roll_torque(masked, robot->tracker.roll_locked());
+    if (!robot->client.write_torque(masked)) {
         set_error("IPC 写入失败：串口通信服务端未运行");
         return 3;
     }
