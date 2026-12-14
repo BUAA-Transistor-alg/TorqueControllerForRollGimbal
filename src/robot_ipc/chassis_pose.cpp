@@ -16,6 +16,10 @@ constexpr double kTwoPi = 2.0 * kPi;
 constexpr double kYawMeasurementStdDev = 0.01;
 // yaw 角 EKF 初始 yaw 角速度标准差（rad/s）
 constexpr double kYawInitialRateStdDev = 0.2;
+// roll 固定模式下关节角吸收对偏离原始关节角的惩罚权重。roll 轴固定时大 yaw 与小 yaw
+// 的转轴近似平行，存在近奇异方向：极小的 tilt 失配就会沿该方向产生大幅关节角跳动。
+// 施加惩罚后，沿近奇异方向的失配留给底盘姿态修正，可稳定吸收的 yaw、pitch 失配仍由关节吸收。
+constexpr double kLockedJointRegularization = 1.0e-2;
 
 double wrap_angle(double angle) {
     return std::atan2(std::sin(angle), std::cos(angle));
@@ -216,6 +220,51 @@ bool solve_linear3(const math::Matrix3d& matrix, const math::Vector3d& rhs,
     return true;
 }
 
+// 自由关节数最多 4 的正规方程求解，部分主元高斯消元；矩阵奇异时返回 false
+bool solve_linear_system(int count, double matrix[4][4], const double rhs[4],
+                         double solution[4]) {
+    double a[4][4];
+    double b[4];
+    for (int row = 0; row < count; ++row) {
+        b[row] = rhs[row];
+        for (int column = 0; column < count; ++column) {
+            a[row][column] = matrix[row][column];
+        }
+    }
+    for (int pivot = 0; pivot < count; ++pivot) {
+        int best = pivot;
+        for (int row = pivot + 1; row < count; ++row) {
+            if (std::fabs(a[row][pivot]) > std::fabs(a[best][pivot])) {
+                best = row;
+            }
+        }
+        if (std::fabs(a[best][pivot]) < 1.0e-14) {
+            return false;
+        }
+        if (best != pivot) {
+            for (int column = 0; column < count; ++column) {
+                std::swap(a[pivot][column], a[best][column]);
+            }
+            std::swap(b[pivot], b[best]);
+        }
+        for (int row = pivot + 1; row < count; ++row) {
+            const double factor = a[row][pivot] / a[pivot][pivot];
+            for (int column = pivot; column < count; ++column) {
+                a[row][column] -= factor * a[pivot][column];
+            }
+            b[row] -= factor * b[pivot];
+        }
+    }
+    for (int row = count - 1; row >= 0; --row) {
+        double sum = b[row];
+        for (int column = row + 1; column < count; ++column) {
+            sum -= a[row][column] * solution[column];
+        }
+        solution[row] = sum / a[row][row];
+    }
+    return true;
+}
+
 double determinant3(const double matrix[3][3]) {
     return matrix[0][0] * (matrix[1][1] * matrix[2][2] - matrix[1][2] * matrix[2][1]) -
            matrix[0][1] * (matrix[1][0] * matrix[2][2] - matrix[1][2] * matrix[2][0]) +
@@ -244,27 +293,41 @@ AbsorptionResult absorb_angles(const math::Matrix3d& target, const double raw_an
         ++free_count;
     }
 
-    double angles[4] = {raw_angles[0], raw_angles[1], raw_angles[2], raw_angles[3]};
+    // 吸收的参考角度：roll 固定时固定 roll 分量；关节角由它出发向目标旋转吸收
+    double anchor[4] = {raw_angles[0], raw_angles[1], raw_angles[2], raw_angles[3]};
     if (locked) {
-        angles[1] = locked_roll;
+        anchor[1] = locked_roll;
     }
+    double angles[4] = {anchor[0], anchor[1], anchor[2], anchor[3]};
+    // 完整四轴模式可以完全吸收失配，不需要惩罚；roll 固定模式加入偏离原始关节角的惩罚
+    const double regularization = locked ? kLockedJointRegularization : 0.0;
 
     const auto residual_of = [&target](const double values[4]) {
         return rotation_log(target * math::transpose(chain_rotation(values)));
     };
-    const auto evaluate = [&residual_of](const double values[4], math::Vector3d& residual) {
-        residual = residual_of(values);
-        return 0.5 * math::dot(residual, residual);
+    const auto evaluate = [&residual_of, &anchor, &free_joints, free_count,
+                           regularization](const double values[4],
+                                             math::Vector3d& residual_value,
+                                             double& cost_value) {
+        residual_value = residual_of(values);
+        cost_value = 0.5 * math::dot(residual_value, residual_value);
+        for (int index = 0; index < free_count; ++index) {
+            const double deviation =
+                values[free_joints[index]] - anchor[free_joints[index]];
+            cost_value += 0.5 * regularization * deviation * deviation;
+        }
     };
 
-    // 阻尼高斯-牛顿：最小化残余旋转的平方，阻尼下限避免在奇异构型上产生大幅关节改动
-    math::Vector3d residual = residual_of(angles);
-    double value = 0.5 * math::dot(residual, residual);
+    // 阻尼高斯-牛顿：roll 固定模式同时惩罚关节角偏离原始测量，
+    // 未吸收的失配在返回后以残余旋转施加到底盘姿态上
+    math::Vector3d residual;
+    double value = 0.0;
+    evaluate(angles, residual, value);
     double trust = 0.1;
     double damping = 1.0e-3;
     int plateau = 0;
     for (int iteration = 0; iteration < 100; ++iteration) {
-        if (std::sqrt(math::dot(residual, residual)) < 1.0e-13) {
+        if (regularization == 0.0 && std::sqrt(math::dot(residual, residual)) < 1.0e-13) {
             break;
         }
         // 数值 Jacobian：3×free_count
@@ -282,7 +345,8 @@ AbsorptionResult absorb_angles(const math::Matrix3d& target, const double raw_an
                 jacobian[row][index] = (forward[row] - backward[row]) / (2.0 * kStep);
             }
         }
-        math::Matrix3d jjt = math::Matrix3d::zero();
+        double normal[4][4] = {{0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0},
+                               {0.0, 0.0, 0.0, 0.0}, {0.0, 0.0, 0.0, 0.0}};
         double gradient[4] = {0.0, 0.0, 0.0, 0.0};
         double scale = 1.0;
         for (int row = 0; row < 3; ++row) {
@@ -291,7 +355,6 @@ AbsorptionResult absorb_angles(const math::Matrix3d& target, const double raw_an
                 for (int index = 0; index < free_count; ++index) {
                     sum += jacobian[row][index] * jacobian[column][index];
                 }
-                jjt(row, column) = sum;
                 scale += sum;
             }
             for (int index = 0; index < free_count; ++index) {
@@ -299,6 +362,22 @@ AbsorptionResult absorb_angles(const math::Matrix3d& target, const double raw_an
             }
         }
         damping = std::max(damping, 1.0e-6 * scale);
+        for (int index = 0; index < free_count; ++index) {
+            const int joint = free_joints[index];
+            gradient[index] += regularization * (angles[joint] - anchor[joint]);
+        }
+        for (int row = 0; row < free_count; ++row) {
+            for (int column = 0; column < free_count; ++column) {
+                double sum = 0.0;
+                for (int axis = 0; axis < 3; ++axis) {
+                    sum += jacobian[axis][row] * jacobian[axis][column];
+                }
+                if (row == column) {
+                    sum += regularization + damping;
+                }
+                normal[row][column] = sum;
+            }
+        }
         double gradient_norm = 0.0;
         for (int index = 0; index < free_count; ++index) {
             gradient_norm += gradient[index] * gradient[index];
@@ -306,20 +385,17 @@ AbsorptionResult absorb_angles(const math::Matrix3d& target, const double raw_an
         if (std::sqrt(gradient_norm) < 1.0e-14 * scale) {
             break;
         }
-        const math::Matrix3d damped = jjt + math::Matrix3d::identity() * damping;
-        math::Vector3d intermediate;
-        if (!solve_linear3(damped, residual * (-1.0), intermediate)) {
+        double rhs[4] = {0.0, 0.0, 0.0, 0.0};
+        double delta[4] = {0.0, 0.0, 0.0, 0.0};
+        for (int index = 0; index < free_count; ++index) {
+            rhs[index] = -gradient[index];
+        }
+        if (!solve_linear_system(free_count, normal, rhs, delta)) {
             break;
         }
-        double delta[4] = {0.0, 0.0, 0.0, 0.0};
         double delta_norm = 0.0;
         for (int index = 0; index < free_count; ++index) {
-            double sum = 0.0;
-            for (int row = 0; row < 3; ++row) {
-                sum += jacobian[row][index] * intermediate[row];
-            }
-            delta[index] = sum;
-            delta_norm += sum * sum;
+            delta_norm += delta[index] * delta[index];
         }
         delta_norm = std::sqrt(delta_norm);
         if (delta_norm > trust) {
@@ -334,7 +410,8 @@ AbsorptionResult absorb_angles(const math::Matrix3d& target, const double raw_an
             candidate[free_joints[index]] += delta[index];
         }
         math::Vector3d candidate_residual;
-        const double candidate_value = evaluate(candidate, candidate_residual);
+        double candidate_value = 0.0;
+        evaluate(candidate, candidate_residual, candidate_value);
         if (candidate_value < value) {
             const double improvement = value - candidate_value;
             for (int joint = 0; joint < 4; ++joint) {
@@ -524,6 +601,10 @@ void PoseTracker::reset() {
     yaw_covariance00_ = 0.0;
     yaw_covariance01_ = 0.0;
     yaw_covariance11_ = 0.0;
+    has_previous_joint_angles_ = false;
+    for (double& angle : previous_joint_angles_) {
+        angle = 0.0;
+    }
 }
 
 void PoseTracker::set_tilt_time_constant(double seconds) {
@@ -649,7 +730,13 @@ PoseSolution PoseTracker::update(const ImuMeasurement& imu, const JointMeasureme
     solution.joints = joints;
     for (int joint = 0; joint < 4; ++joint) {
         solution.joints.angle[joint] = absorption.angles[joint];
+        if (has_previous_joint_angles_ && std::isfinite(elapsed) && elapsed > 0.0) {
+            solution.joints.velocity[joint] =
+                (absorption.angles[joint] - previous_joint_angles_[joint]) / elapsed;
+        }
+        previous_joint_angles_[joint] = absorption.angles[joint];
     }
+    has_previous_joint_angles_ = true;
     return solution;
 }
 

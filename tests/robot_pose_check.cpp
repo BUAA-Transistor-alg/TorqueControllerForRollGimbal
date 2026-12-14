@@ -1094,6 +1094,99 @@ bool check_yaw_filter_smoothing() {
 }
 
 // 检查 14：yaw 角接近 ±π 且量测有噪声时，EKF 的新息环绕与输出连续性
+// 检查滤波后关节角速度与相邻两帧滤波后关节角的差分一致
+bool check_filtered_joint_velocity() {
+    const double elapsed = 0.01;
+    PoseTracker tracker;
+    tracker.reset();
+    double previous[4] = {0.0, 0.0, 0.0, 0.0};
+    bool has_previous = false;
+    double worst = 0.0;
+    for (int frame = 0; frame < 100; ++frame) {
+        double joint_angle[4] = {
+            0.2 * elapsed * frame,
+            0.1,
+            -0.3 + 0.4 * elapsed * frame,
+            -0.2 + 0.25 * elapsed * frame,
+        };
+        const Chain chain = build_chain(0.05, 0.3, 0.4, joint_angle);
+        ImuMeasurement imu;
+        if (!fill_imu_angles(chain.head, imu)) {
+            printf("[失败] 滤波后关节角速度：IMU 欧拉角构造退化\n");
+            return false;
+        }
+        JointMeasurement joints;
+        for (int joint = 0; joint < 4; ++joint) {
+            joints.angle[joint] = joint_angle[joint];
+        }
+        const PoseSolution solution = tracker.update(imu, joints, elapsed);
+        if (has_previous) {
+            for (int joint = 0; joint < 4; ++joint) {
+                const double expected =
+                    (solution.joints.angle[joint] - previous[joint]) / elapsed;
+                worst = std::max(worst,
+                                 std::fabs(solution.joints.velocity[joint] - expected));
+            }
+        }
+        for (int joint = 0; joint < 4; ++joint) {
+            previous[joint] = solution.joints.angle[joint];
+        }
+        has_previous = true;
+    }
+    if (!(worst < 1.0e-9)) {
+        printf("[失败] 滤波后关节角速度与关节角差分不一致：%.3e\n", worst);
+        return false;
+    }
+    return true;
+}
+
+// 检查 15：roll 固定在近零角时，倾斜滤波滞后只进入底盘姿态修正，
+// 不沿大 yaw、小 yaw 的近奇异方向产生关节角跳动
+bool check_locked_roll_singular_conditioning() {
+    const double locked_roll = 0.025;
+    const double joint_angle[4] = {0.3, locked_roll, 0.2, -0.1};
+    const double slope_direction = 0.1;
+    const double base_yaw = 0.5;
+
+    PoseTracker tracker;
+    tracker.set_locked_roll(locked_roll);
+    tracker.reset();
+
+    double worst_consistency = 0.0;
+    double worst_large_yaw = 0.0;
+    double worst_small_yaw = 0.0;
+    for (int frame = 0; frame < 300; ++frame) {
+        const double slope = 0.2 + 0.02 * std::sin(0.25 * frame);
+        const Chain chain = build_chain(slope, slope_direction, base_yaw, joint_angle);
+        ImuMeasurement imu;
+        if (!fill_imu_angles(chain.head, imu)) {
+            printf("[失败] roll 固定近奇异条件：IMU 欧拉角构造退化\n");
+            return false;
+        }
+        JointMeasurement measured;
+        for (int joint = 0; joint < 4; ++joint) {
+            measured.angle[joint] = joint_angle[joint];
+        }
+        measured.angle[1] = locked_roll + 0.0005 * std::sin(0.3 * frame);
+        const PoseSolution solution = tracker.update(imu, measured, 0.01);
+        const Mat3 predicted = multiply(chassis_matrix(solution.pose.slope_angle,
+                                                       solution.pose.slope_direction,
+                                                       wrap_angle(solution.pose.yaw)),
+                                        chain_matrix(solution.joints.angle));
+        worst_consistency = std::max(worst_consistency, max_difference(predicted, chain.head));
+        worst_large_yaw = std::max(worst_large_yaw,
+                                   std::fabs(solution.joints.angle[0] - joint_angle[0]));
+        worst_small_yaw = std::max(worst_small_yaw,
+                                   std::fabs(solution.joints.angle[2] - joint_angle[2]));
+    }
+    if (worst_consistency > 1.0e-12 || worst_large_yaw > 0.02 || worst_small_yaw > 0.02) {
+        printf("[失败] roll 固定近奇异条件：一致性 %.3e，大 yaw 偏差 %.4f，小 yaw 偏差 %.4f\n",
+               worst_consistency, worst_large_yaw, worst_small_yaw);
+        return false;
+    }
+    return true;
+}
+
 bool check_yaw_filter_wrap_noise() {
     const double joint_angle[4] = {0.3, -0.2, 0.1, -0.15};
     const double slope_angle = 0.1;
@@ -1198,6 +1291,12 @@ int main() {
         ok = false;
     }
     if (!check_yaw_filter_wrap_noise()) {
+        ok = false;
+    }
+    if (!check_filtered_joint_velocity()) {
+        ok = false;
+    }
+    if (!check_locked_roll_singular_conditioning()) {
         ok = false;
     }
     if (!ok) {

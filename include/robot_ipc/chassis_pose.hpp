@@ -24,13 +24,14 @@
 //   * 滤波结果不能直接与原始关节角组合出原始 IMU 姿态，因此每帧求解一组修改后的关节角
 //     与一个施加在滤波后底盘姿态上的修正旋转，使
 //         （滤波后底盘姿态 × 修正旋转）× 修改后的关节链 = 原始 IMU 姿态
-//     在浮点精度内严格成立。修正旋转的转角取可达范围内的最小值；在修正最小的前提下，
-//     修改后的关节角尽量贴近原始测量值。能被关节角吸收的失配全部放进关节角，剩余部分
-//     以最小旋转施加到滤波后底盘姿态上。
+//     在浮点精度内严格成立。能被关节角稳定吸收的失配放进关节角，剩余部分以最小旋转施加
+//     到滤波后底盘姿态上。
 //   * roll 固定模式下由调用方指定固定的 roll 轴角度：该关节角不参与吸收，输出等于指定值，
-//     其余关节角与底盘姿态修正承担一致性。完整四轴模式下四个关节角都参与吸收。
-//   * 输出中的关节速度保持原始测量值；yaw 角速度与 yaw 角加速度仍由原始 IMU 与关节测量
-//     反解，不经过滤波。
+//     其余关节角与底盘姿态修正承担一致性。该模式下大 yaw 与小 yaw 转轴接近平行，吸收对
+//     关节角偏离原始测量的量施加正则化，避免近奇异方向把微小 tilt 失配放大为大幅关节角跳动，
+//     无法稳定吸收的失配留给底盘姿态修正。完整四轴模式下四个关节角都参与吸收。
+//   * 输出的关节角速度由相邻两帧修改后的关节角按 elapsed 差分得到，与修改后的关节角同口径；
+//     yaw 角速度与 yaw 角加速度仍由原始 IMU 与关节测量反解，不经过滤波。
 
 #include "gimbal_dynamics/math_types.hpp"
 
@@ -103,7 +104,8 @@ public:
     void clear_locked_roll();
     bool roll_locked() const { return roll_locked_; }
 
-    // elapsed 为与上一次 update 的实际间隔（秒），首次调用忽略；返回值中的关节角为修改后值
+    // elapsed 为与上一次 update 的实际间隔（秒），首次调用忽略；返回值中的关节角为修改后值，
+    // 关节角速度由相邻两帧修改后关节角按 elapsed 差分，与修改后关节角保持同一口径
     PoseSolution update(const ImuMeasurement& imu, const JointMeasurement& joints, double elapsed);
 
 private:
@@ -126,6 +128,10 @@ private:
     double yaw_covariance00_ = 0.0;
     double yaw_covariance01_ = 0.0;
     double yaw_covariance11_ = 0.0;
+
+    // 上一帧修改后的关节角，用于差分得到与修改后关节角一致的角度速度
+    bool has_previous_joint_angles_ = false;
+    double previous_joint_angles_[4] = {0.0, 0.0, 0.0, 0.0};
 };
 
 }  // namespace robot

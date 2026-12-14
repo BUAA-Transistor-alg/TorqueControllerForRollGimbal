@@ -26,9 +26,9 @@ PID 模式与 MPC 模式的目标位置限幅相同：大 yaw 取 ±π，其余�
 作为当前参考目标，其余 20 个元素作为未来 0.2 s 的预瞄目标，已压入的目标点数值不再变化；按训练时
 的 142 维观测布局输出归一化动作，再乘以标称电机力矩系数得到力矩。
 
-MPC 模式用标称模型求解固定时域最优控制问题，代价包含角度跟踪、零目标的速度正则化、力矩幅值、
-力矩变化率与关节软限位，求解器在 C++ 端用反向伴随梯度完成优化；目标位置同样由按键以固定速度移动，
-未来目标由滚动目标序列给出，每拍只新增尾端的当前目标。
+MPC 模式使用实车辨识模型（默认 data/roll_locked_model_real.npz，可通过 --mpc-model 指定）求解固定时域最优控制问题，
+代价包含角度跟踪、零目标的速度正则化、力矩幅值、力矩变化率与关节软限位，求解器在 C++ 端用反向伴随梯度完成优化；
+目标位置同样由按键以固定速度移动，未来目标由滚动目标序列给出，每拍只新增尾端的当前目标。
 
 界面按观测中的坡度、坡向与底盘 yaw 计算底盘姿态 R0 = R_G R_z(ψ)，地面、基座与四个刚体都画在
 该姿态下。仿真后端可在启动时设置坡度、坡向、底盘 yaw 与参考点加速度；实机后端每个控制拍用头部
@@ -67,11 +67,13 @@ import time
 import numpy as np
 import pybullet as p
 
+import gimbal_dynamics as gd
 import params
 from backend import make_simulation_env
 from controllers import MpcController, PidController, RlController, TorqueController
 
 DEFAULT_POLICY = Path(__file__).resolve().parents[2] / "data" / "rl_final.pt"
+DEFAULT_MPC_MODEL = Path(__file__).resolve().parents[2] / "data" / "roll_locked_model_real.npz"
 STEP = 0.01  # 仿真步长（100 Hz），与仿真后端一致
 FRAME_DT = STEP
 
@@ -177,11 +179,29 @@ def create_visual_body(shape_id, position, color, mass: float = 0.0) -> int:
     )
 
 
+def load_mpc_model(path: Path) -> gd.TcrgModel:
+    """读取辨识出的 56 维原始参数，构造 MPC 控制器使用的模型。"""
+    if not path.exists():
+        raise FileNotFoundError(f"MPC 模型文件不存在：{path}")
+    with np.load(path) as data:
+        if "model" not in data.files:
+            raise ValueError(f"{path} 缺少 model 字段")
+        raw = np.asarray(data["model"], dtype=float)
+    if raw.shape != (56,):
+        raise ValueError(f"{path} 的 model 形状为 {raw.shape}，需要 (56,)")
+    if not np.all(np.isfinite(raw)):
+        raise ValueError(f"{path} 的 model 包含非有限值")
+    return gd.make_model(raw[0:4], raw[4:16].reshape(4, 3),
+                         raw[16:40].reshape(4, 6), raw[40:52].reshape(4, 3),
+                         raw[52:56])
+
+
 class Viewer:
     def __init__(self, direct: bool = False, mode: str = "torque",
                  target_rate: float | None = None,
                  policy_path: str | None = None, environment=None,
-                 terrain: dict | None = None, base: dict | None = None):
+                 terrain: dict | None = None, base: dict | None = None,
+                 mpc_model_path: str | Path | None = None):
         if mode not in ("torque", "pid", "rl", "mpc"):
             raise ValueError("未知模式 %s" % mode)
         self.direct = direct
@@ -231,6 +251,8 @@ class Viewer:
         self.mode = mode
         self.target_rate = params.TARGET_RATE if target_rate is None else target_rate
         self.policy_path = Path(policy_path) if policy_path else DEFAULT_POLICY
+        self.mpc_model_path = (Path(mpc_model_path)
+                               if mpc_model_path is not None else DEFAULT_MPC_MODEL)
         self.controllers = {}
         self.observation = None
         self.mode_text_id = -1
@@ -248,7 +270,8 @@ class Viewer:
             elif self.mode == "rl":
                 self.controllers["rl"] = RlController(self.target_rate, self.policy_path)
             else:
-                self.controllers["mpc"] = MpcController(self.target_rate)
+                self.controllers["mpc"] = MpcController(
+                    self.target_rate, model=load_mpc_model(self.mpc_model_path))
         return self.controllers[self.mode]
 
     def reset(self) -> None:
@@ -440,6 +463,9 @@ def main() -> int:
                         help="目标位置模式下按住按键时目标位置速度，rad/s")
     parser.add_argument("--policy", default=None,
                         help="策略模式使用的检查点路径，默认 data/rl_final.pt")
+    parser.add_argument("--mpc-model", type=Path, default=DEFAULT_MPC_MODEL,
+                        help="MPC 模式使用的辨识模型 npz（含 56 维 model 字段），"
+                             "默认 data/roll_locked_model_real.npz")
     parser.add_argument("--lock-roll", action="store_true",
                         help="无界面模式下在中途锁定 roll 轴，末尾解锁，用于自检")
     parser.add_argument("--slope-angle", type=float, default=0.0,
@@ -461,7 +487,7 @@ def main() -> int:
         environment = RealGimbalEnv()
     viewer = Viewer(direct=arguments.direct, mode=arguments.mode,
                     target_rate=arguments.target_rate, policy_path=arguments.policy,
-                    environment=environment,
+                    environment=environment, mpc_model_path=arguments.mpc_model,
                     terrain={"slope_angle": math.radians(arguments.slope_angle),
                              "slope_direction": math.radians(arguments.slope_direction)},
                     base={"yaw": math.radians(arguments.base_yaw),

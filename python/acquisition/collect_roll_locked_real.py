@@ -9,7 +9,8 @@ collect_roll_locked.py 的分段协议在三轴闭环采集，保存格式与仿
   * 初始状态取实测值，参考轨迹按实测首点平移；
   * roll 角取 reset() 后第一帧的原始测量，全部分段共用；
   * PID 不含前馈；
-  * 小 yaw 与 pitch 的硬限位取手动遥控端点内侧 0.03 rad；采集目标在硬限位内侧再留 0.07 rad 并填满该区间；实际越界时丢弃该段重采。
+  * 小 yaw 与 pitch 的硬限位取手动遥控端点内侧 0.03 rad；采集目标在硬限位内侧再留 0.07 rad 并填满该区间；实际越界时丢弃该段重采；
+  * 小 yaw 与 pitch 的目标位置经过速度、加速度受限的平滑，避免目标切换造成力矩饱和与机械冲击。
 
 运行前确认车辆静止、roll 已机械锁定、串口通信服务端已启动。
 
@@ -42,8 +43,21 @@ POINTS = 300
 HOLD_POINTS = 300
 MAX_ATTEMPTS = 6
 TARGET_MARGIN = 0.07
+# static 分段平移后目标与实测首点只差浮点舍入量，低于该阈值的偏差不参与范围缩放
+TARGET_SCALE_TOLERANCE = 1.0e-9
 # JOINTS 顺序为大 yaw、小 yaw、pitch；列 1 是小 yaw（关节 2），列 2 是 pitch（关节 3）
 LIMITED_COLUMNS = ((1, 2), (2, 3))
+# 小 yaw 与 pitch 目标平滑：限制目标速度与加速度，避免目标切换时力矩饱和与机械冲击
+SMALL_YAW_COLUMN = 1
+SMALL_YAW_JOINT = JOINTS[1]
+PITCH_COLUMN = 2
+PITCH_JOINT = JOINTS[2]
+SMALL_YAW_TARGET_MAX_VELOCITY = 2.0
+SMALL_YAW_TARGET_MAX_ACCELERATION = 30.0
+SMALL_YAW_TARGET_TRACK_GAIN = 12.0
+PITCH_TARGET_MAX_VELOCITY = 2.0
+PITCH_TARGET_MAX_ACCELERATION = 30.0
+PITCH_TARGET_TRACK_GAIN = 12.0
 
 GAINS_KP = np.array([params.REAL_PID_KP[joint] for joint in JOINTS], dtype=float)
 GAINS_KI = np.array([params.REAL_PID_KI[joint] for joint in JOINTS], dtype=float)
@@ -80,15 +94,37 @@ def pid_command(error: np.ndarray, integral: np.ndarray, target_velocity: np.nda
     return command, integral
 
 
-def hold(robot: Robot, target: np.ndarray, points: int, frame,
-         initial_integral: np.ndarray):
-    """在目标角度附近做 PID 保持，返回末帧与积分状态。"""
+def smooth_joint_target(start: float, desired: np.ndarray, max_velocity: float,
+                        max_acceleration: float, track_gain: float):
+    """把期望的关节目标平滑成速度、加速度受限的目标轨迹。
+
+    返回平滑后的目标位置与目标速度；起点取当前关节角，目标速度从零开始。
+    """
+    target = np.zeros(len(desired))
+    velocity = np.zeros(len(desired))
+    position = float(start)
+    speed = 0.0
+    for k in range(len(desired)):
+        desired_speed = track_gain * (float(desired[k]) - position)
+        desired_speed = min(max(desired_speed, -max_velocity), max_velocity)
+        speed += min(max(desired_speed - speed, -max_acceleration * DT),
+                     max_acceleration * DT)
+        position += speed * DT
+        target[k] = position
+        velocity[k] = speed
+    return target, velocity
+
+
+def hold(robot: Robot, target_q: np.ndarray, target_v: np.ndarray, points: int,
+         frame, initial_integral: np.ndarray):
+    """沿保持目标轨迹做 PID 保持，返回末帧与积分状态。"""
     integral = np.array(initial_integral, dtype=float, copy=True)
-    deadline = time.monotonic()
-    for _ in range(points):
+    deadline = time.monotonic() + DT
+    for k in range(points):
         current = joint_vector(frame, "angle")
         velocity = joint_vector(frame, "velocity")
-        command, integral = pid_command(target - current, integral, np.zeros(3), velocity)
+        command, integral = pid_command(target_q[k] - current, integral, target_v[k],
+                                        velocity)
         write_torque(robot, command)
         deadline = pace(deadline)
         frame = robot.update()
@@ -96,12 +132,24 @@ def hold(robot: Robot, target: np.ndarray, points: int, frame,
 
 
 def hold_at_current(robot: Robot, points: int, initial_integral: np.ndarray):
-    """大 yaw 保持当前角，小 yaw 到 0，pitch 到 -0.1，返回末帧与积分状态。"""
+    """大 yaw 保持当前角，小 yaw 平滑回到 0，pitch 到 -0.1，返回末帧与积分状态。"""
     frame = robot.update()
-    target = joint_vector(frame, "angle")
-    target[1] = 0.0
-    target[2] = -0.1
-    return hold(robot, target, points, frame, initial_integral)
+    held = joint_vector(frame, "angle")
+    target_q = np.tile(held, (points, 1))
+    target_v = np.zeros((points, 3))
+    target, velocity = smooth_joint_target(
+        held[SMALL_YAW_COLUMN], np.zeros(points),
+        SMALL_YAW_TARGET_MAX_VELOCITY, SMALL_YAW_TARGET_MAX_ACCELERATION,
+        SMALL_YAW_TARGET_TRACK_GAIN)
+    target_q[:, SMALL_YAW_COLUMN] = target
+    target_v[:, SMALL_YAW_COLUMN] = velocity
+    target, velocity = smooth_joint_target(
+        held[PITCH_COLUMN], np.full(points, -0.1),
+        PITCH_TARGET_MAX_VELOCITY, PITCH_TARGET_MAX_ACCELERATION,
+        PITCH_TARGET_TRACK_GAIN)
+    target_q[:, PITCH_COLUMN] = target
+    target_v[:, PITCH_COLUMN] = velocity
+    return hold(robot, target_q, target_v, points, frame, initial_integral)
 
 
 def fit_target(target_q: np.ndarray, target_v: np.ndarray,
@@ -118,9 +166,9 @@ def fit_target(target_q: np.ndarray, target_v: np.ndarray,
         maximum = float(np.max(deviation))
         minimum = float(np.min(deviation))
         ratios = []
-        if maximum > 0.0:
+        if maximum > TARGET_SCALE_TOLERANCE:
             ratios.append((upper - start) / maximum)
-        if minimum < 0.0:
+        if minimum < -TARGET_SCALE_TOLERANCE:
             ratios.append((lower - start) / minimum)
         if not ratios:
             continue
@@ -142,7 +190,7 @@ def run_segment(robot: Robot, target_q: np.ndarray, target_v: np.ndarray,
     imu_age = np.zeros(points)
     integral = np.array(initial_integral, dtype=float, copy=True)
     frame = initial_frame
-    deadline = time.monotonic()
+    deadline = time.monotonic() + DT
     for k in range(points):
         current = joint_vector(frame, "angle")
         velocity = joint_vector(frame, "velocity")
@@ -208,6 +256,18 @@ def collect(arguments) -> None:
                 if not fit_target(target_q, target_v, start_angle):
                     print(f"第 {segment:2d} 段目标超出安全区间，丢弃重采")
                     continue
+                for column, joint, max_velocity, max_acceleration, track_gain in (
+                        (SMALL_YAW_COLUMN, SMALL_YAW_JOINT,
+                         SMALL_YAW_TARGET_MAX_VELOCITY, SMALL_YAW_TARGET_MAX_ACCELERATION,
+                         SMALL_YAW_TARGET_TRACK_GAIN),
+                        (PITCH_COLUMN, PITCH_JOINT,
+                         PITCH_TARGET_MAX_VELOCITY, PITCH_TARGET_MAX_ACCELERATION,
+                         PITCH_TARGET_TRACK_GAIN)):
+                    target, velocity = smooth_joint_target(
+                        float(start_angle[column]), target_q[:, joint],
+                        max_velocity, max_acceleration, track_gain)
+                    target_q[:, joint] = target
+                    target_v[:, joint] = velocity
                 result = run_segment(robot, target_q, target_v, settled, integral,
                                      arguments.points)
                 if result is not None:
