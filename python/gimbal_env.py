@@ -30,8 +30,10 @@ REFINEMENT = 2
 TORQUE_LIMIT = 10.0
 JOINT_LIMITS = ((None, None),
                 (-45.0 * math.pi / 180.0, 5.0 * math.pi / 180.0),
-                (-50.0 * math.pi / 180.0, 50.0 * math.pi / 180.0),
-                (-25.0 * math.pi / 180.0, 10.0 * math.pi / 180.0))
+                # 小 yaw：手动遥控端点 -1.0822 到 +1.0346 rad，硬限位两侧各收 0.03 rad
+                (-1.0522, 1.0046),
+                # pitch：手动遥控端点 -0.5256 到 +0.2980 rad，硬限位两侧各收 0.03 rad
+                (-0.4956, 0.2680))
 
 
 def make_terrain_from(config) -> gd.TcrgTerrain:

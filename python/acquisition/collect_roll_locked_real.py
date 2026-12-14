@@ -9,7 +9,7 @@ collect_roll_locked.py 的分段协议在三轴闭环采集，保存格式与仿
   * 初始状态取实测值，参考轨迹按实测首点平移；
   * roll 角取 reset() 后第一帧的原始测量，全部分段共用；
   * PID 不含前馈；
-  * 小 yaw 与 pitch 的目标在硬限位内侧保留 5° 余量，目标越界或实际越界时丢弃该段重采。
+  * 小 yaw 与 pitch 的硬限位取手动遥控端点内侧 0.03 rad；采集目标在硬限位内侧再留 0.07 rad 并填满该区间；实际越界时丢弃该段重采。
 
 运行前确认车辆静止、roll 已机械锁定、串口通信服务端已启动。
 
@@ -41,7 +41,7 @@ SEGMENTS = 24
 POINTS = 300
 HOLD_POINTS = 300
 MAX_ATTEMPTS = 6
-TARGET_MARGIN = math.radians(5.0)
+TARGET_MARGIN = 0.07
 # JOINTS 顺序为大 yaw、小 yaw、pitch；列 1 是小 yaw（关节 2），列 2 是 pitch（关节 3）
 LIMITED_COLUMNS = ((1, 2), (2, 3))
 
@@ -106,7 +106,7 @@ def hold_at_current(robot: Robot, points: int, initial_integral: np.ndarray):
 
 def fit_target(target_q: np.ndarray, target_v: np.ndarray,
                start_angle: np.ndarray) -> bool:
-    """以实测首点为中心收缩小 yaw 与 pitch 的目标，使其落在安全区间内。"""
+    """以实测首点为中心缩放小 yaw 与 pitch 的目标，使其填满安全区间。"""
     for column, joint in LIMITED_COLUMNS:
         low, high = JOINT_LIMITS[joint]
         lower = low + TARGET_MARGIN
@@ -117,11 +117,14 @@ def fit_target(target_q: np.ndarray, target_v: np.ndarray,
         deviation = target_q[:, joint] - start
         maximum = float(np.max(deviation))
         minimum = float(np.min(deviation))
-        scale = 1.0
+        ratios = []
         if maximum > 0.0:
-            scale = min(scale, (upper - start) / maximum)
+            ratios.append((upper - start) / maximum)
         if minimum < 0.0:
-            scale = min(scale, (lower - start) / minimum)
+            ratios.append((lower - start) / minimum)
+        if not ratios:
+            continue
+        scale = min(ratios)
         target_q[:, joint] = start + scale * deviation
         target_v[:, joint] *= scale
     return True

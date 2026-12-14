@@ -116,7 +116,8 @@ def collect(arguments) -> None:
         robot.set_roll_lock(float(first.angle[1]))
         start = joint_vector(first, "angle")
         target = np.array(start, copy=True)
-        clamp_safe(target)
+        target[1] = 0.0
+        target[2] = -0.1
         frame = first
         integral = np.zeros(3)
         frame, integral, _, _, _, _ = run(

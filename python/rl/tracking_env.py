@@ -36,8 +36,8 @@ PREVIEW_STEPS = 20
 LIMIT_MARGIN = 2.0 * math.pi / 180.0
 LIMIT_LOOKAHEAD = 0.04
 ROLL_LIMIT = (-45.0 * math.pi / 180.0, 5.0 * math.pi / 180.0)
-SMALL_YAW_LIMIT = (-50.0 * math.pi / 180.0, 50.0 * math.pi / 180.0)
-PITCH_LIMIT = (-25.0 * math.pi / 180.0, 10.0 * math.pi / 180.0)
+SMALL_YAW_LIMIT = (-1.0522, 1.0046)
+PITCH_LIMIT = (-0.4956, 0.2680)
 LIMITS = (None, ROLL_LIMIT, SMALL_YAW_LIMIT, PITCH_LIMIT)
 SLOPE_LIMIT = 10.0 * math.pi / 180.0
 

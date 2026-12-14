@@ -114,7 +114,7 @@ flowchart TD
 
 - 底盘静止：驻车并支撑，停在坡道、垫块或转台上改变 $\lambda$ 与 $\gamma$；每个分段内 $\lambda$、$\gamma$、$\psi$ 恒定。
 - 采集期间 yaw 角速度、yaw 角加速度与底盘线加速度接近零。当前辨识脚本按每个分段的常量底盘姿态构造回归行，不接收逐帧底盘运动；车辆行驶中采集需要另外记录这些量并扩展回归行。
-- 三轴闭环跟踪参考轨迹，roll 力矩为 0。小 yaw 与 pitch 的硬限位为 ±50° 与 -25° 到 +10°；目标轨迹在这两个限位内侧再留 5° 余量。
+- 三轴闭环跟踪参考轨迹，roll 力矩为 0。小 yaw 与 pitch 的硬限位取手动遥控端点（小 yaw -1.0822 到 +1.0346 rad，pitch -0.5256 到 +0.2980 rad）两侧各收 0.03 rad：小 yaw -1.0522 到 +1.0046 rad，pitch -0.4956 到 +0.2680 rad。采集目标序列的范围在硬限位内侧再收 0.07 rad：小 yaw -0.9822 到 +0.9346 rad，pitch -0.4256 到 +0.1980 rad。
 - 锁定角按第 4.1 节取得。只有一个锁定角时，全部 24 个分段共用该值；交付状态能更换锁定角时，每个角度都采集，分段数在各角度之间分配。
 - 每个分段 300 个采样点、10 ms 周期；分段总数 24 个。
 
@@ -122,12 +122,12 @@ flowchart TD
 
 - 沿用 [collect_roll_locked.py:95](python/acquisition/collect_roll_locked.py#L95) 的三种参考：静态、阶跃与多正弦；大 yaw 用 0.5 到 3 rad/s 的多正弦，频率再高会通过耦合把其余关节推出限位。
 - 实车不能设置初始位姿。每个分段开始前静止，记录实测三轴角度与零速度，把参考轨迹整体平移到实测首点，避免起始大误差与超调。
-- 参考幅值按参考类型缩放到限位内并留余量（多正弦留 10% 到 12%）。目标按实测首点平移后，再以首点为中心收缩到小 yaw 与 pitch 的安全区间（硬限位内侧 5°）；收缩后仍无法落在安全区间时丢弃该段重采。
+- 参考幅值按参考类型缩放到限位内并留余量（多正弦留 10% 到 12%）。目标按实测首点平移后，再以首点为中心缩放并填满小 yaw 与 pitch 的安全区间（硬限位内侧 0.07 rad）；起始点落在安全区间外时丢弃该段重采。
 - 跟踪用 PID（不含前馈），增益按第 5 节更新。
 
 ### 8.3 采集循环
 
-实车采集直接运行 [collect_roll_locked_real.py](python/acquisition/collect_roll_locked_real.py)；它复用 [collect_roll_locked.py](python/acquisition/collect_roll_locked.py) 的参考轨迹函数，PID 形式与仿真采集相同，读写走 `Robot` 的 `update` 与 `write_torque`。接管时完成 `reset()` 与 `set_roll_lock(θ_r)`，之后 `θ_r` 不再改变。每个分段开始前把当前角度钳到安全区间，用 PID 保持 `hold-points` 个采样点，读取初始状态。实际采样中小 yaw 或 pitch 一旦超出硬限位，立即写零力矩、丢弃该段，并用新参考重采，最多 6 次；连续 6 次失败则报错。每个采样点执行：
+实车采集直接运行 [collect_roll_locked_real.py](python/acquisition/collect_roll_locked_real.py)；它复用 [collect_roll_locked.py](python/acquisition/collect_roll_locked.py) 的参考轨迹函数，PID 形式与仿真采集相同，读写走 `Robot` 的 `update` 与 `write_torque`。接管时完成 `reset()` 与 `set_roll_lock(θ_r)`，之后 `θ_r` 不再改变。每个分段开始前大 yaw 保持当前角、小 yaw 到 0、pitch 到 -0.1，用 PID 保持 `hold-points` 个采样点，读取初始状态。实际采样中小 yaw 或 pitch 一旦超出硬限位，立即写零力矩、丢弃该段，并用新参考重采，最多 6 次；连续 6 次失败则报错。每个采样点执行：
 
 1. 调用 `update` 读一个数据帧，得到该时刻的 `angle`、`velocity`、`slope_angle`、`slope_direction`、`base_yaw`、`server_time`（直接使用 `Robot` 接口时同时取 `mcu_age` 与 `imu_age`），以及上一周期执行的 `torque` 回读；
 2. 用 `angle`、`velocity` 计算 PID，得到从该采样点到下一个采样点的三轴力矩，roll 分量置 0；
