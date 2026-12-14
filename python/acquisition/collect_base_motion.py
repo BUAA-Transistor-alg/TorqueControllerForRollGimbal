@@ -29,7 +29,7 @@ FAST_AMPLITUDES = [0.10, 0.06, 0.08, 0.08]
 FAST_FREQUENCIES = [5.0, 5.0, 5.0, 5.0]
 LIMITS = (None, (-45.0 * math.pi / 180.0, 5.0 * math.pi / 180.0),
           (-50.0 * math.pi / 180.0, 50.0 * math.pi / 180.0),
-          (-45.0 * math.pi / 180.0, 45.0 * math.pi / 180.0))
+          (-25.0 * math.pi / 180.0, 10.0 * math.pi / 180.0))
 
 
 def reference(rng):

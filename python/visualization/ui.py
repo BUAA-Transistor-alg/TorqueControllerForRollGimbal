@@ -242,7 +242,9 @@ class Viewer:
             if self.mode == "torque":
                 self.controllers["torque"] = TorqueController()
             elif self.mode == "pid":
-                self.controllers["pid"] = PidController(self.target_rate)
+                self.controllers["pid"] = PidController(
+                    self.target_rate,
+                    real=not getattr(self.env, "supports_base_acceleration", True))
             elif self.mode == "rl":
                 self.controllers["rl"] = RlController(self.target_rate, self.policy_path)
             else:

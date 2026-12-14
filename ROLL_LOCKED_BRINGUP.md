@@ -114,7 +114,7 @@ flowchart TD
 
 - 底盘静止：驻车并支撑，停在坡道、垫块或转台上改变 $\lambda$ 与 $\gamma$；每个分段内 $\lambda$、$\gamma$、$\psi$ 恒定。
 - 采集期间 yaw 角速度、yaw 角加速度与底盘线加速度接近零。当前辨识脚本按每个分段的常量底盘姿态构造回归行，不接收逐帧底盘运动；车辆行驶中采集需要另外记录这些量并扩展回归行。
-- 三轴闭环跟踪参考轨迹，roll 力矩为 0。
+- 三轴闭环跟踪参考轨迹，roll 力矩为 0。小 yaw 与 pitch 的硬限位为 ±50° 与 -25° 到 +10°；目标轨迹在这两个限位内侧再留 5° 余量。
 - 锁定角按第 4.1 节取得。只有一个锁定角时，全部 24 个分段共用该值；交付状态能更换锁定角时，每个角度都采集，分段数在各角度之间分配。
 - 每个分段 300 个采样点、10 ms 周期；分段总数 24 个。
 
@@ -122,20 +122,18 @@ flowchart TD
 
 - 沿用 [collect_roll_locked.py:95](python/acquisition/collect_roll_locked.py#L95) 的三种参考：静态、阶跃与多正弦；大 yaw 用 0.5 到 3 rad/s 的多正弦，频率再高会通过耦合把其余关节推出限位。
 - 实车不能设置初始位姿。每个分段开始前静止，记录实测三轴角度与零速度，把参考轨迹整体平移到实测首点，避免起始大误差与超调。
-- 参考幅值按参考类型缩放到限位内并留余量（多正弦留 10% 到 12%）；运行中到达限位或出现力矩饱和时终止该分段，降低强度重新采集。
+- 参考幅值按参考类型缩放到限位内并留余量（多正弦留 10% 到 12%）。目标按实测首点平移后，再以首点为中心收缩到小 yaw 与 pitch 的安全区间（硬限位内侧 5°）；收缩后仍无法落在安全区间时丢弃该段重采。
 - 跟踪用 PID（不含前馈），增益按第 5 节更新。
 
 ### 8.3 采集循环
 
-实车采集直接运行 [collect_roll_locked_real.py](python/acquisition/collect_roll_locked_real.py)；它复用 [collect_roll_locked.py](python/acquisition/collect_roll_locked.py) 的参考轨迹函数，PID 形式与仿真采集相同，读写走 `Robot` 的 `update` 与 `write_torque`。接管时完成 `reset()` 与 `set_roll_lock(θ_r)`，之后 `θ_r` 不再改变。每个分段开始前用 PID 保持当前角度直到静止，读取初始状态。每个采样点执行：
+实车采集直接运行 [collect_roll_locked_real.py](python/acquisition/collect_roll_locked_real.py)；它复用 [collect_roll_locked.py](python/acquisition/collect_roll_locked.py) 的参考轨迹函数，PID 形式与仿真采集相同，读写走 `Robot` 的 `update` 与 `write_torque`。接管时完成 `reset()` 与 `set_roll_lock(θ_r)`，之后 `θ_r` 不再改变。每个分段开始前把当前角度钳到安全区间，用 PID 保持 `hold-points` 个采样点，读取初始状态。实际采样中小 yaw 或 pitch 一旦超出硬限位，立即写零力矩、丢弃该段，并用新参考重采，最多 6 次；连续 6 次失败则报错。每个采样点执行：
 
 1. 调用 `update` 读一个数据帧，得到该时刻的 `angle`、`velocity`、`slope_angle`、`slope_direction`、`base_yaw`、`server_time`（直接使用 `Robot` 接口时同时取 `mcu_age` 与 `imu_age`），以及上一周期执行的 `torque` 回读；
 2. 用 `angle`、`velocity` 计算 PID，得到从该采样点到下一个采样点的三轴力矩，roll 分量置 0；
 3. 逐轴限幅后调用 `write_torque([τ1, 0, τ3, τ4])`；
 4. 记录 `q[k]`、`qdot[k]` 为该时刻状态，`tau[k]` 为第 3 步写入的限幅后力矩；`slope_angle`、`slope_direction`、`base_yaw` 每个分段取一次，`initial_angle`、`initial_velocity` 取该分段首点；
-5. 记录 `torque` 回读与数据年龄；力矩饱和或超出限位时写零力矩并终止该分段。
-
-每个采样点检查非有限值、限位、力矩饱和与数据超时。任一条件触发时立即写零力矩、终止该分段并记录原因。
+5. 记录 `torque` 回读与数据年龄。
 
 ```
 python3 python/acquisition/collect_roll_locked_real.py \
@@ -156,12 +154,12 @@ python3 python/acquisition/collect_roll_locked_real.py \
 
 ### 8.5 数据检查
 
-- 形状、有限值与关节限位；
+- 形状、有限值与关节限位；小 yaw 或 pitch 实际超出硬限位的分段已在采集时丢弃，不会出现在数据里；
 - 锁定角在 roll 限位内；
 - `initial_angle` 与 `q[:, 0]` 一致，`initial_velocity` 接近零；
 - 回读 `torque` 与写入 `tau` 的时间关系：用阶跃段检查两者的延迟，延迟固定时按延迟把回读移位后再比较；
 - 相邻数据帧的 `server_time` 间隔不超过自检上界，超出的分段作废；
-- 力矩不超过 `AXIS_TORQUE_LIMIT`，出现饱和的分段降低强度重采；
+- 力矩不超过 `AXIS_TORQUE_LIMIT`；出现饱和时记录，采集脚本只做指令限幅，不因饱和中断；
 - `qdd` 由 `qdot` 差分得到，最大绝对值不超过 1000 rad/s²（[roll_locked_data_check.py:25](tests/roll_locked_data_check.py#L25) 的量级上限），超过时检查编码器噪声与时间戳；
 - roll 角读数波动接近编码器量化误差。
 

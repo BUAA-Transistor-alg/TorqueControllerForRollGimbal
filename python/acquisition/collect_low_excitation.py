@@ -25,7 +25,7 @@ DT = 0.01
 POINTS = 300
 ROLL_LIMIT = (-45.0 * math.pi / 180.0, 5.0 * math.pi / 180.0)
 SMALL_YAW_LIMIT = (-50.0 * math.pi / 180.0, 50.0 * math.pi / 180.0)
-PITCH_LIMIT = (-45.0 * math.pi / 180.0, 45.0 * math.pi / 180.0)
+PITCH_LIMIT = (-25.0 * math.pi / 180.0, 10.0 * math.pi / 180.0)
 LIMITS = (None, ROLL_LIMIT, SMALL_YAW_LIMIT, PITCH_LIMIT)
 ROLL_CENTER = -0.18
 

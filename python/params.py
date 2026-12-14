@@ -45,6 +45,12 @@ PID_KI = [0.2, 0.4, 0.2, 0.2]
 PID_KD = [0.5, 0.4, 0.15, 0.2]
 PID_INTEGRAL_LIMIT = 3.0
 
+# 实车 PID：按实车阶跃实测整定，roll 锁定采集与实车界面使用这一组
+REAL_PID_KP = [0.5, 4.0, 0.2, 8.0]
+REAL_PID_KI = [0.05, 0.4, 0.02, 2.0]
+REAL_PID_KD = [0.1, 0.4, 0.02, 0.5]
+REAL_PID_INTEGRAL_LIMIT = 10.0
+
 # 各轴力矩上限（N·m），取实车通信子模组 McuDataPreprocessor 中四个力矩最大值的绝对值。
 # 关节顺序：大 yaw、roll、小 yaw、pitch。
 AXIS_TORQUE_LIMIT = [6.561, 6.640, 2.000, 3.992]

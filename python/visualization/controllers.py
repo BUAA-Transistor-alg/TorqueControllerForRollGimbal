@@ -110,9 +110,14 @@ class PidController(TargetController):
     目标位置限幅与 MPC 模式相同：大 yaw 取 ±π，其余三轴限制在硬限位内侧 0.07 rad。
     """
 
-    def __init__(self, target_rate: float):
+    def __init__(self, target_rate: float, real: bool = False):
         super().__init__(target_rate)
         self.integral = [0.0, 0.0, 0.0, 0.0]
+        self.kp = np.asarray(params.REAL_PID_KP if real else params.PID_KP, dtype=float)
+        self.ki = np.asarray(params.REAL_PID_KI if real else params.PID_KI, dtype=float)
+        self.kd = np.asarray(params.REAL_PID_KD if real else params.PID_KD, dtype=float)
+        self.integral_limit = (params.REAL_PID_INTEGRAL_LIMIT if real
+                               else params.PID_INTEGRAL_LIMIT)
 
     def reset(self, observation: dict) -> None:
         super().reset(observation)
@@ -127,12 +132,12 @@ class PidController(TargetController):
         for joint in range(4):
             error = self.target[joint] - angle[joint]
             self.integral[joint] = max(
-                -params.PID_INTEGRAL_LIMIT,
-                min(params.PID_INTEGRAL_LIMIT, self.integral[joint] + error * dt),
+                -self.integral_limit,
+                min(self.integral_limit, self.integral[joint] + error * dt),
             )
-            value = (params.PID_KP[joint] * error
-                     + params.PID_KI[joint] * self.integral[joint]
-                     - params.PID_KD[joint] * velocity[joint])
+            value = (self.kp[joint] * error
+                     + self.ki[joint] * self.integral[joint]
+                     - self.kd[joint] * velocity[joint])
             limit = params.AXIS_TORQUE_LIMIT[joint]
             torque[joint] = max(-limit, min(limit, value))
         return torque
