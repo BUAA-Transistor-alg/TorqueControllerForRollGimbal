@@ -94,8 +94,7 @@ def collect(segments: int, seed: int, output: Path) -> None:
             target_velocity[segment, k] = target_v[k]
             error = target_q[k] - q[segment, k]
             integral = np.clip(integral + error * DT, -integral_clip, integral_clip)
-            feedforward = env.feedforward_torque()
-            command = (feedforward + gains_kp * error + gains_ki * integral
+            command = (gains_kp * error + gains_ki * integral
                        + gains_kd * (target_v[k] - qdot[segment, k]))
             command = np.clip(command, -limit, limit)
             if k + 1 < POINTS:

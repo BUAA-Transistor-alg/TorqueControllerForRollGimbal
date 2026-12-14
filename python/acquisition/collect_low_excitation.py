@@ -1,6 +1,6 @@
 """低激励采集协议：参数化的幅值、频率、坡度与增益，用于寻找满足精度要求的最小激励。
 
-协议与 collect_closed_loop.py 一致：真实模型 + PID 前馈闭环，段内底盘静止，
+协议与 collect_closed_loop.py 一致：真实模型 + PID 闭环，段内底盘静止，
 每段 3 s、300 点、dt=0.01，随后按固定噪声标准加噪。所有关节目标为小幅多正弦，
 另混入静态保持段（速度接近零，仍能提供重力方向信息）。
 """
@@ -125,8 +125,7 @@ def simulate_segment(rng, kind, amplitude_scale, frequency_scale, static_amplitu
         qdot[k] = velocity
         error = target_q[k] - current
         integral = np.clip(integral + error * DT, -integral_clip, integral_clip)
-        feedforward = env.feedforward_torque()
-        command = np.clip(feedforward + gains_kp * error + gains_ki * integral
+        command = np.clip(gains_kp * error + gains_ki * integral
                           + gains_kd * (target_v[k] - velocity), -10.0, 10.0)
         if k + 1 < POINTS:
             observation = env.step({"torque": command})

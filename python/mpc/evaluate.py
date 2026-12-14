@@ -1,6 +1,6 @@
 """闭环评估：同一场景、同一组各轴力矩上限下对比 PID 与两种 MPC。
 
-PID 使用 params.py 的 KP/KI/KD 与 bias_torque 前馈；MPC 分别使用设计参数模型与
+PID 使用 params.py 的 KP/KI/KD；MPC 分别使用设计参数模型与
 data/identified_final.npz 的辨识参数模型。被控对象默认为失配参数，关节限位按硬挡块
 处理。指标包含限位内跟踪 RMSE、最大误差、撞限位步数、力矩均方与单步求解时间，
 图表保存到 data/mpc/。
@@ -33,15 +33,12 @@ LINE_STYLES = {"PID": "-", "MPC (design)": "--", "MPC (identified)": "-."}
 
 
 class PidController:
-    """params.py 增益加 bias_torque 前馈的 PID，微分作用在测量角速度上，输出限幅与 MPC 一致。"""
+    """params.py 增益的 PID，微分作用在测量角速度上，输出限幅与 MPC 一致。"""
 
     horizon = 1
 
-    def __init__(self, context: gd.Context, model: gd.TcrgModel,
-                 torque_limit: Sequence[float] = TORQUE_LIMIT,
+    def __init__(self, torque_limit: Sequence[float] = TORQUE_LIMIT,
                  dt: float = scenarios.DT):
-        self.context = context
-        self.model = model
         self.torque_limit = np.asarray(torque_limit, dtype=float)
         self.dt = float(dt)
         self.kp = np.asarray(params.PID_KP, dtype=float)
@@ -59,10 +56,7 @@ class PidController:
         error = np.asarray(target_angle[0], dtype=float) - angle
         self.integral = np.clip(self.integral + error * self.dt,
                                 -self.integral_limit, self.integral_limit)
-        state = gd.make_state(angle, velocity)
-        feedforward = np.asarray(self.context.bias_torque(
-            self.model, terrain, base, state))
-        output = (feedforward + self.kp * error + self.ki * self.integral
+        output = (self.kp * error + self.ki * self.integral
                   - self.kd * velocity)
         output = np.clip(output, -self.torque_limit, self.torque_limit)
         self.last_info = {"solve_time": time.perf_counter() - started,
@@ -259,8 +253,7 @@ def main() -> None:
     # 控制结果与线程数无关。
     with gd.Context(arguments.threads) as context:
         controllers = {
-            "PID": PidController(context, scenarios.design_model(),
-                                 torque_limit=arguments.torque_limit),
+            "PID": PidController(torque_limit=arguments.torque_limit),
             "MPC (design)": MpcController(scenarios.design_model(),
                                           horizon=arguments.horizon,
                                           torque_limit=arguments.torque_limit,

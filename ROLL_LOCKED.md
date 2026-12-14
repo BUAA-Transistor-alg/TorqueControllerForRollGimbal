@@ -134,7 +134,9 @@ I_o12 = I_o1 + F I_o2 Fᵀ + m2 [(|o2|²) I₃ - o2 o2ᵀ] + 2 (o2·F h2) I₃ -
 - `locked_angle` (segments,)：每段的锁定 roll 角；`terrain` (segments, 2)、`base_yaw` (segments,)；
 - `initial_angle`、`initial_velocity` (segments, 3)，`dt`、`points` 与真值四自由度参数。
 
-锁定期间 roll 轴不需要激励序列，采集只驱动剩余三个关节；每段使用不同锁定角，让合并关系随角度变化。参考轨迹、PID 闭环与限位重试策略与 `collect_rich_data.py` 一致。
+锁定期间 roll 轴不需要激励序列，采集只驱动剩余三个关节；每段使用不同锁定角，让合并关系随角度变化。参考轨迹、PID 闭环（不含前馈）与限位重试策略与 `collect_rich_data.py` 一致。
+
+仿真采集按段随机锁定角；实车交付状态只有一个锁定角时全部段共用该值，使用 `python/acquisition/collect_roll_locked_real.py` 采集，字段与上面相同。
 
 ```
 python3 python/acquisition/collect_roll_locked.py --segments 24 --seed 20261201

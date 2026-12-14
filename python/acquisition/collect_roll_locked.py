@@ -1,4 +1,4 @@
-"""roll 轴锁定三自由度数据采集：限位内闭环 PID，按段轮换静态、阶跃与多正弦参考。
+"""roll 轴锁定三自由度数据采集（仿真）：限位内闭环 PID，按段轮换静态、阶跃与多正弦参考。
 
 锁定 roll 轴后仿真只推进大 yaw、小 yaw、pitch 三个关节，roll 角固定且速度为零，
 因此状态与力矩都是三自由度；每段记录该段的锁定角度，供后续辨识使用。
@@ -10,6 +10,9 @@
   initial_angle, initial_velocity (segments, 3)
   dt, points, gravity
   mass, com, inertia, joint_offsets, damping  真实四自由度参数
+
+本脚本在仿真环境中按计算速度推进，不等待实时；实车采集使用
+python/acquisition/collect_roll_locked_real.py。
 """
 
 from __future__ import annotations
@@ -149,8 +152,7 @@ def simulate_segment(rng: np.random.Generator, kind: str, strength: float, point
         error = target_q[k, list(JOINTS)] - current
         integral = np.clip(integral + error * DT, -params.PID_INTEGRAL_LIMIT,
                            params.PID_INTEGRAL_LIMIT)
-        feedforward = env.feedforward_torque()[list(JOINTS)]
-        command = (feedforward + gains_kp * error + gains_ki * integral
+        command = (gains_kp * error + gains_ki * integral
                    + gains_kd * (target_v[k, list(JOINTS)] - velocity))
         observation = env.step({"torque": [float(command[0]), 0.0,
                                            float(command[1]), float(command[2])]})
@@ -176,6 +178,7 @@ def simulate_segment(rng: np.random.Generator, kind: str, strength: float, point
 
 
 def collect(segments: int, seed: int, points: int, output: Path) -> None:
+    print("仿真采集：按计算速度推进，不等待实时；实车采集使用 collect_roll_locked_real.py")
     rng = np.random.default_rng(seed)
     q = np.zeros((segments, points, 3))
     qdot = np.zeros((segments, points, 3))

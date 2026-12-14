@@ -96,11 +96,6 @@ class RealGimbalEnv(gimbal_env.Environment):
             "steps": self.steps,
         }
 
-    def feedforward_torque(self):
-        """当前状态下的偏置力矩（重力、科氏、底盘运动），用于控制器前馈。"""
-        return np.asarray(self.context.bias_torque(self.model, self.terrain, self.base,
-                                                   self._state))
-
     def inverse_dynamics(self, acceleration):
         """当前状态下达到给定关节角加速度所需的关节力矩。"""
         return np.asarray(self.context.inverse_dynamics(self.model, self.terrain,
@@ -126,7 +121,7 @@ class RealGimbalEnv(gimbal_env.Environment):
         return False
 
     def _cache_frame(self, frame: TcrgRobotObservation) -> None:
-        """把一帧观测换算成 gd 对象缓存，供前馈与逆动力学使用。"""
+        """把一帧观测换算成 gd 对象缓存，供逆动力学与状态读取使用。"""
         self._state = gd.make_state(
             [frame.angle[i] for i in range(4)],
             [frame.velocity[i] for i in range(4)])

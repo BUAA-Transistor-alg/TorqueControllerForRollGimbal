@@ -223,11 +223,6 @@ class GimbalEnv(Environment):
             "steps": self.steps,
         }
 
-    def feedforward_torque(self):
-        """当前状态下的偏置力矩（重力、科氏、底盘运动），用于控制器前馈。"""
-        return np.asarray(self.context.bias_torque(self.model, self.terrain, self.base,
-                                                   self._state))
-
     def inverse_dynamics(self, acceleration):
         """当前状态下达到给定关节角加速度所需的关节力矩。"""
         return np.asarray(self.context.inverse_dynamics(self.model, self.terrain,

@@ -1,6 +1,6 @@
 """富激励闭环 PID 数据采集：限位内多正弦 + 静态保持 + 快速阶跃，随后加噪。
 
-采集协议与 collect_closed_loop.py 一致：真实模型 + PID 前馈闭环，段内底盘静止，
+采集协议与 collect_closed_loop.py 一致：真实模型 + PID 闭环，段内底盘静止，
 每段 3 s、300 点、dt=0.01；随后按同一噪声标准加高斯噪声（新种子）。
 """
 
@@ -135,8 +135,7 @@ def simulate_segment(rng, kind: str, strength: float, slope: float, direction: f
         qdot[k] = velocity
         error = target_q[k] - current
         integral = np.clip(integral + error * DT, -integral_clip, integral_clip)
-        feedforward = env.feedforward_torque()
-        command = (feedforward + gains_kp * error + gains_ki * integral
+        command = (gains_kp * error + gains_ki * integral
                    + gains_kd * (target_v[k] - velocity))
         limited = np.clip(command, -limit, limit)
         saturation += int(np.sum(np.abs(command) > limit + 1.0e-9))

@@ -1,8 +1,8 @@
 """采集带底盘晃动（偏航摆动）与滑移（水平加速度）的闭环数据，用于检验静态底盘假设的容忍性。
 
 底盘状态按模型支持的形式给出：偏航角随时间摆动（含角速度与角加速度），
-底盘参考点带水平线加速度（滑移）。控制器前馈使用真实底盘状态，因此记录力矩里
-含有底盘运动引起的真实力矩。
+底盘参考点带水平线加速度（滑移）。控制器只用 PID 反馈，记录力矩里含底盘运动
+与重力引起的真实力矩。
 """
 
 from __future__ import annotations
@@ -102,8 +102,7 @@ def simulate_segment(rng, yaw_amplitude, yaw_frequency, slip_amplitude, slip_fre
         qdot[k] = velocity
         error = target_q[k] - current
         integral = np.clip(integral + error * DT, -1.0, 1.0)
-        feedforward = env.feedforward_torque()
-        command = np.clip(feedforward + gains_kp * error + gains_ki * integral
+        command = np.clip(gains_kp * error + gains_ki * integral
                           + gains_kd * (target_v[k] - velocity), -10.0, 10.0)
         if k + 1 < POINTS:
             observation = env.step({"torque": command})

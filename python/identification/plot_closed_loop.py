@@ -41,8 +41,7 @@ def simulate(context, model, data, segment: int):
         angles[k] = q
         error = target[k] - q
         integral = np.clip(integral + error * dt, -integral_limit, integral_limit)
-        feedforward = context.bias_torque(model, terrain, base, state)
-        command = (np.asarray(feedforward) + kp * error + ki * integral
+        command = (kp * error + ki * integral
                    + kd * (target_velocity[k] - qdot))
         command = np.clip(command, -limit, limit)
         torques[k] = command

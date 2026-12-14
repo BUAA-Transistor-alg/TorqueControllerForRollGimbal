@@ -123,19 +123,24 @@ flowchart TD
 - 沿用 [collect_roll_locked.py:95](python/acquisition/collect_roll_locked.py#L95) 的三种参考：静态、阶跃与多正弦；大 yaw 用 0.5 到 3 rad/s 的多正弦，频率再高会通过耦合把其余关节推出限位。
 - 实车不能设置初始位姿。每个分段开始前静止，记录实测三轴角度与零速度，把参考轨迹整体平移到实测首点，避免起始大误差与超调。
 - 参考幅值按参考类型缩放到限位内并留余量（多正弦留 10% 到 12%）；运行中到达限位或出现力矩饱和时终止该分段，降低强度重新采集。
-- 跟踪用带前馈的 PID，前馈取先验模型在当前状态的偏置力矩（`RealGimbalEnv.feedforward_torque`）；增益按第 5 节更新。
+- 跟踪用 PID（不含前馈），增益按第 5 节更新。
 
 ### 8.3 采集循环
 
-实车采集程序按本节循环实现；参考轨迹、PID 与前馈复用 [collect_roll_locked.py](python/acquisition/collect_roll_locked.py) 的函数，读写接口换成 `Robot` 的 `update` 与 `write_torque`。接管时完成 `reset()` 与 `set_roll_lock(θ_r)`，之后 `θ_r` 不再改变。每个分段开始前写零力矩、等待静止、读取初始状态。每个采样点执行：
+实车采集直接运行 [collect_roll_locked_real.py](python/acquisition/collect_roll_locked_real.py)；它复用 [collect_roll_locked.py](python/acquisition/collect_roll_locked.py) 的参考轨迹函数，PID 形式与仿真采集相同，读写走 `Robot` 的 `update` 与 `write_torque`。接管时完成 `reset()` 与 `set_roll_lock(θ_r)`，之后 `θ_r` 不再改变。每个分段开始前用 PID 保持当前角度直到静止，读取初始状态。每个采样点执行：
 
 1. 调用 `update` 读一个数据帧，得到该时刻的 `angle`、`velocity`、`slope_angle`、`slope_direction`、`base_yaw`、`server_time`（直接使用 `Robot` 接口时同时取 `mcu_age` 与 `imu_age`），以及上一周期执行的 `torque` 回读；
-2. 用 `angle`、`velocity` 计算 PID 与前馈，得到从该采样点到下一个采样点的三轴力矩，roll 分量置 0；
+2. 用 `angle`、`velocity` 计算 PID，得到从该采样点到下一个采样点的三轴力矩，roll 分量置 0；
 3. 逐轴限幅后调用 `write_torque([τ1, 0, τ3, τ4])`；
 4. 记录 `q[k]`、`qdot[k]` 为该时刻状态，`tau[k]` 为第 3 步写入的限幅后力矩；`slope_angle`、`slope_direction`、`base_yaw` 每个分段取一次，`initial_angle`、`initial_velocity` 取该分段首点；
-5. 记录 `torque` 回读、饱和标记与数据年龄。
+5. 记录 `torque` 回读与数据年龄；力矩饱和或超出限位时写零力矩并终止该分段。
 
 每个采样点检查非有限值、限位、力矩饱和与数据超时。任一条件触发时立即写零力矩、终止该分段并记录原因。
+
+```
+python3 python/acquisition/collect_roll_locked_real.py \
+  --segments 24 --points 300 --output data/roll_locked_data_real.npz
+```
 
 ### 8.4 保存字段
 
@@ -147,7 +152,7 @@ flowchart TD
 - `initial_angle`、`initial_velocity`：形状 (segments, 3)，取该分段首个采样点的实测值；
 - `dt`、`points`、`gravity`；
 - `mass`、`com`、`inertia`、`joint_offsets`、`damping`：新车的 CAD 先验，[roll_locked_fit.py:88](python/identification/roll_locked_fit.py#L88) 的 `load_dataset` 要求这些字段；辨识过程不把它们当作真值，参考模型由 `--reference` 指定，这些字段用于数据校验与记录；
-- 附加字段：`server_time`、`mcu_age`、`imu_age`、`saturation`、版本号，供数据检查使用，辨识脚本不读取。
+- 附加字段：`torque_readback`、`server_time`、`mcu_age`、`imu_age`、版本号，供数据检查使用，辨识脚本不读取。
 
 ### 8.5 数据检查
 
