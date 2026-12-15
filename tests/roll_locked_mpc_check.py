@@ -35,6 +35,12 @@ def main() -> None:
                 "limit_upper", "limit_margin"):
         if np.asarray(parameters["weights"][key]).shape != (3,):
             raise RuntimeError(f"三自由度权重 {key} 形状错误")
+    weights = parameters["weights"]
+    if not (weights["angle_weights"][2] == 1.0
+            and weights["velocity_weights"][2] == 0.05
+            and weights["torque_weights"][2] == 0.1
+            and weights["torque_rate_weights"][2] == 2.5):
+        raise RuntimeError(f"pitch 阻尼权重不正确：{weights}")
     controller = MpcController(target_rate=2.0, lock_angle=0.0)
     try:
         controller.reset(observation())

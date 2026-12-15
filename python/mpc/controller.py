@@ -172,6 +172,14 @@ def make_controller(model: gd.TcrgModel, parameter_set: str = "current",
 # roll 锁定三自由度控制器使用的关节编号与力矩上限，顺序为大 yaw、小 yaw、pitch。
 ROLL_LOCKED_JOINTS = (0, 2, 3)
 ROLL_LOCKED_TORQUE_LIMIT = np.asarray(TORQUE_LIMIT, dtype=float)[list(ROLL_LOCKED_JOINTS)]
+ROLL_LOCKED_PITCH_INDEX = 2
+# 实车手动拉到 pitch 最高机械限位再释放时，原 robust 权重会让 pitch 在力矩限幅附近
+# 形成持续极限环；三自由度 pitch 在 robust 基础上提高速度、力矩和力矩变化率权重，
+# 角度权重保持 1。
+ROLL_LOCKED_PITCH_ANGLE_WEIGHT = 1.0
+ROLL_LOCKED_PITCH_VELOCITY_WEIGHT = 0.05
+ROLL_LOCKED_PITCH_TORQUE_WEIGHT = 0.1
+ROLL_LOCKED_PITCH_TORQUE_RATE_WEIGHT = 2.5
 
 
 def roll_locked_parameters(name: str = "robust") -> dict:
@@ -182,6 +190,10 @@ def roll_locked_parameters(name: str = "robust") -> dict:
         key: (np.asarray(value, dtype=float)[list(ROLL_LOCKED_JOINTS)].copy()
               if isinstance(value, np.ndarray) else value)
         for key, value in weights.items()}
+    locked["angle_weights"][ROLL_LOCKED_PITCH_INDEX] = ROLL_LOCKED_PITCH_ANGLE_WEIGHT
+    locked["velocity_weights"][ROLL_LOCKED_PITCH_INDEX] = ROLL_LOCKED_PITCH_VELOCITY_WEIGHT
+    locked["torque_weights"][ROLL_LOCKED_PITCH_INDEX] = ROLL_LOCKED_PITCH_TORQUE_WEIGHT
+    locked["torque_rate_weights"][ROLL_LOCKED_PITCH_INDEX] = ROLL_LOCKED_PITCH_TORQUE_RATE_WEIGHT
     return {
         "horizon": parameters["horizon"],
         "max_iter": parameters["max_iter"],
