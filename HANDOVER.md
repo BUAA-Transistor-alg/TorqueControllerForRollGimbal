@@ -4,8 +4,9 @@
 
 - 工作目录：`/home/huhu233/rm2027/TorqueControllerForRollGimbal`，分支 `main`；本地改动与新增文件都没有 commit。
 - 实车目录：`/home/rm1/TorqueControllerForRollGimbal`，SSH `rm1@192.168.1.43`，辅助脚本 `research/robot_ssh.py`。车端已经同步并重新构建 `gimbal_dynamics_c`、`gimbal_control`、`gimbal_control_service`。
-- 当前车端没有 `ui.py` 与 `gimbal_control_service` 进程。最后只读状态：大 yaw `-2.4978 rad`，roll `+0.0242 rad`，小 yaw `+0.0092 rad`，pitch `-0.2195 rad`；pitch 回读力矩 `+0.8800 N·m`；slope_angle `+0.0398 rad`，slope_direction `+0.8446 rad`，base_yaw `+1.2404 rad`。
-- 最终控制器：C++ 工作线程完成 100 Hz 控制，使用单一权重组；没有积分项、固定 pitch 力矩偏置和高低目标权重切换。模型失配与摩擦由 MPC 预测模型中的常数输入扰动状态补偿，扰动观测器使用上一拍写入的施加力矩，并带 `3.0 s` 泄漏时间常数。底盘 yaw 角速度与角加速度先经 `0.2 s` 一阶低通。启动与复位时用当前位形的模型静态重力矩初始化首拍力矩。实车锁定角取首帧实测 roll 角。
+- 当前车端没有 `ui.py` 与 `gimbal_control_service` 进程。2026-12-15 23:16 最后一轮结构模态采集结束后，车端只读状态为大 yaw `-0.3098 rad`、roll `+0.0243 rad`、小 yaw `+0.0077 rad`、pitch `-0.2162 rad`；pitch 回读力矩 `+0.8670 N·m`；slope_angle `+0.0365 rad`，slope_direction `+2.2522 rad`，base_yaw `+0.6513 rad`。远程数据已经下载到本地 `data/remote/`，远程可以关闭。
+- 最终控制器：C++ 工作线程完成 100 Hz 控制，使用单一权重组；没有积分项、固定 pitch 力矩偏置和高低目标权重切换。模型失配与摩擦由 MPC 预测模型中的常数输入扰动状态补偿，扰动观测器使用上一拍写入的施加力矩，并带 `3.0 s` 泄漏时间常数和 `DISTURBANCE_INCREMENT_LIMIT=(0.05, 0.01, 0.01)` 每拍变化率限幅。底盘 yaw 角速度与角加速度先经 `0.2 s` 一阶低通。启动与复位时用当前位形的模型静态重力矩初始化首拍力矩。实车锁定角取首帧实测 roll 角。
+- 最新用户 UI trace 为 `data/ui_mpc_trace.csv`（2026-12-15 22:52，154 s），已经归档到本地 `data/remote/ui_mpc_trace_user2.csv`。该 trace 由加入变化率限幅之前的版本采集；其中高位目标手动扰动后出现 5.5 Hz pitch 与 11 Hz 小 yaw 振荡，定位为结构柔性模态，见“结构柔性模态与数据采集”。
 - 本地完整 `ctest` 为 12/12 通过；Python 校验脚本 7 个全部通过；生产配置在 bench 的 `calibrated`、`calibrated_delay1`、`noisy` 三套 plant 的全部标准场景稳定。
 
 ## 用户要求与实测结果
@@ -52,7 +53,7 @@
 - `TARGET_RATE=3.0`，`CONTROL_DT=0.01`，`REFINEMENT=1`，`HORIZON=20`，`MAX_ITER=12`，`TOLERANCE=1e-4`。
 - `TORQUE_LIMIT=(6.561, 2.000, 3.992)`，`TARGET_BOUNDS=((-pi, pi), (-0.9822, 0.9346), (-0.4256, 0.1980))`，`LIMIT_MARGIN=0.07`。
 - `ANGLE_WEIGHTS=(4,3,10)`，`VELOCITY_WEIGHTS=(0.08,0.08,0.15)`，`TORQUE_WEIGHTS=(0.02,0.02,0.01)`，`TORQUE_RATE_WEIGHTS=(1.2,1.2,1.5)`，`LIMIT_WEIGHTS=(0,200,200)`。
-- `DISTURBANCE_TIME_CONSTANT=0.12`，`DISTURBANCE_LIMIT=(0.8,0.8,1.2)`，`DISTURBANCE_LEAK_TIME_CONSTANT=3.0`。
+- `DISTURBANCE_TIME_CONSTANT=0.12`，`DISTURBANCE_LIMIT=(0.8,0.8,1.2)`，`DISTURBANCE_INCREMENT_LIMIT=(0.05,0.01,0.01)`，`DISTURBANCE_LEAK_TIME_CONSTANT=3.0`。
 - `BASE_MOTION_TIME_CONSTANT=0.2`，`ANGULAR_VELOCITY_LIMIT=8.0`。
 
 ## 构建、同步与测试
@@ -117,13 +118,24 @@ python3 research/bench/run_bench.py --configs production --plants harsh
 
 - `data/real_tests/final_pitch_cycle.csv`：无 GUI，目标从当前值抬升到 `0.1980`，再压到 `-0.4256`，各保持约 `1.5 s`。控制周期均值 `10.0 ms`、最大值 `10.002 ms`；pitch 最大速度 `2.81 rad/s`、最大力矩 `2.02 N·m`；末 1 s 误差为大 yaw `-0.9 mrad`、小 yaw `-0.5 mrad`、pitch `-0.8 mrad`；求解损失最大 `0.761`，没有触发保护。
 - `data/real_tests/final_ui_pitch_cycle.csv`：GUI 与 C++ 服务，目标上限与下限循环。控制周期均值 `10.0 ms`、90% 分位 `10.001 ms`、99% 分位 `10.006 ms`、最大值 `12.593 ms`；pitch 最大速度 `2.94 rad/s`、最大力矩 `1.95 N·m`；末 1 s 误差为大 yaw `-0.5 mrad`、小 yaw `-0.6 mrad`、pitch `-0.9 mrad`；没有触发保护。
-- `data/real_tests/obs_disturbance_leak3.csv`：无 GUI，pitch 施加 `2 N·m`、`0.2 s` 脉冲，随后保持约 `12 s`。脉冲结束后 pitch `1.27 s` 回到 `0.01 rad` 以内、`1.30 s` 回到 `0.005 rad` 以内；大 yaw `0.25 s`、小 yaw `0.72 s` 回到 `0.005 rad` 以内。`5.5 s` 到 `13.5 s` 的保持段误差均值为大 yaw `-1.9 mrad`、小 yaw `-0.5 mrad`、pitch `+0.4 mrad`，峰峰值为 `1.7 / 0.7 / 0.7 mrad`；没有持续振荡。
+- `data/real_tests/obs_disturbance_leak3.csv`：无 GUI，目标处于低位 `-0.2197`，pitch 施加 `2 N·m`、`0.2 s` 脉冲，随后保持约 `12 s`。脉冲结束后 pitch `1.27 s` 回到 `0.01 rad` 以内、`1.30 s` 回到 `0.005 rad` 以内；大 yaw `0.25 s`、小 yaw `0.72 s` 回到 `0.005 rad` 以内。`5.5 s` 到 `13.5 s` 的保持段误差均值为大 yaw `-1.9 mrad`、小 yaw `-0.5 mrad`、pitch `+0.4 mrad`，峰峰值为 `1.7 / 0.7 / 0.7 mrad`；该目标下没有持续振荡。
+- 加入变化率限幅后的高位目标 `0.198`、向下 `2 N·m`、`0.2 s` 脉冲实车测试：`fix_upper_pulse_W1inc.csv`（Td 0.12、W1）脉冲后 pitch 在 `0.39 s` 回到 `0.01 rad` 以内，最大速度 `5.17 rad/s`，没有触发保护；`fix_upper_pulse_td0.06.csv`（Td 0.06、W1）pitch 在 `0.53 s` 回到 `0.01 rad` 以内，最大速度 `4.72 rad/s`；`fix_upper_pulse_a16_td06.csv`（Td 0.06、pitch 角度权重 16）目标阶跃到 `0.01 rad` 内用时 `0.79 s`，脉冲后 `0.68 s` 回到 `0.01 rad` 以内。上述为短时脉冲测试，结构模态尚未进入预测模型。
 - bench 生产配置回归：`calibrated`、`calibrated_delay1`、`noisy` 三套 plant 的 8 个标准场景全部稳定，没有持续振荡、保护与力矩饱和；`clean_hold` 目标压到底后到达 `-0.422` 至 `-0.424`（目标 `-0.4256`）。`harsh` 预设（2 拍延迟加 20 ms 执行器滞后）出现失稳，说明总延迟预算约 1 拍。
 - 离线与控制分析：`research/control/REPORT.md` 记录了失败轨迹的积分配置复算、积分非线性、频谱与能量、求解器与静力矩分析，以及生产配置的离线对比和预测 RMSE；`research/bench/REPORT.md` 记录了 plant 标定、回放、延迟扫描与 100 Hz 计时；`research/model/REPORT.md` 记录了模型辨识与验证。
 
+## 结构柔性模态与数据采集
+
+- 用户最新 UI trace `data/remote/ui_mpc_trace_user2.csv`（2026-12-15 22:52，154 s）末段手动扰动后的振荡主频：pitch `5.52 Hz`，小 yaw 与 big yaw 速度 `11.01 Hz`；早段手动推扰后 pitch `5.40 Hz`、小 yaw `8.84 Hz`。目标跟踪段（25.5-31 s）主频约 `1.2 Hz`，与结构模态频段分离。
+- 2026-12-15 23:14-23:16 在实车完成五组脉冲模态采集：低位正常控制器、低位软控制器（角度权重 1、1、2，速度权重 0.02、0.02、0.05）、低位强脉冲、高位正常控制器、高位强脉冲。每组包含 pitch、小 yaw、大 yaw 正负脉冲与 pitch+小 yaw 耦合脉冲，100 Hz 记录。数据在 `data/remote/modal_normal_low.csv`、`modal_soft_low.csv`、`modal_strong_low.csv`、`modal_normal_high.csv`、`modal_strong_high.csv`；完整远程数据归档在 `data/remote/real_logs_archive2.tar.gz`。
+- 模态结果：pitch 脉冲激励起小 yaw 约 `9.7-10.8 Hz` 振荡（低位强脉冲下小 yaw 速度峰值 `0.26-0.43 rad/s`，高位 `0.34 rad/s` 左右），同时 pitch 速度主频约 `5.7-6.6 Hz`；小 yaw 脉冲也会激起 pitch 约 `9.4-10.5 Hz`（幅值明显较小）。由包络估计的阻尼比约：小 yaw 模态 `ζ≈0.02-0.04`，pitch 模态 `ζ≈0.055-0.08`。
+- 频率与用户 trace 的 `5.5 Hz` / `11 Hz` 对应，支持小 yaw 到 pitch 这一段连接杆柔性不足导致结构振荡的判断。按当前混合模型三自由度惯量、在小 yaw 与 pitch 之间加入相对转动弹簧的假设，`10 Hz` 相对模态约对应 `k≈35-40 N·m/rad`、`c≈0.13 N·m·s/rad`（按 `ζ≈0.03`）；`5.5-6.6 Hz` pitch 模态可能还需要 pitch 侧或头壳的第二个弹性自由度，或由控制回路参与，需要进一步拟合确认。
+- 当前三自由度 MPC 预测模型没有这些弹性状态。控制器与扰动观测器按刚性模型整定，无法从根本上抑制该结构模态；大扰动或高位目标手动扰动下仍可能被激起。下一步需要在动力学与 MPC 预测中增加柔性状态或柔性关节，用上述脉冲数据辨识刚度、阻尼与耦合，再重新整定观测器与权重；本轮按用户要求完成数据采集与本地分析后停在远程操作之外。
+- 采集脚本：`research/lead/collect_modal.py`、`research/lead/collect_modal2.py`；本地分析脚本：`research/lead/analyze_modal.py`；数据与归档在 `data/remote/`。
+
 ## 已知边界与遗留
 
-- 稳态误差与泄漏的折中：静摩擦会使常值扰动在静止时不可观测。泄漏时间常数 `3.0 s` 用于抑制长期粘滑极限环，实测稳态误差在 `0.4` 至 `1.9 mrad` 区间，随位形与静摩擦状态变化。仿真中持续 `0.2 N·m` pitch 常值负载下，启用观测器的稳态误差为 `-3.2 mrad`，未启用观测器时为 `-81.7 mrad`。如果完全关闭泄漏，长时间保持时可能重新出现缓慢粘滑极限环；泄漏时间常数增大到 `4 s` 以上会缩小稳态残差，同时降低对慢速静摩擦滑动的抑制裕量。
+- 稳态误差与泄漏的折中：静摩擦会使常值扰动在静止时不可观测。泄漏时间常数 `3.0 s` 用于抑制长期粘滑极限环，实测稳态误差在 `0.4` 至 `1.9 mrad` 区间，随位形与静摩擦状态变化。
+- 结构模态：当前动力学与 MPC 没有小 yaw 到 pitch 的弹性环节，实测 `~10-11 Hz` 小 yaw 模态、`~5.5-6.6 Hz` pitch 模态没有进入预测；这是用户高位目标手动扰动振荡发散的待建模根因。现有变化率限幅与 Td 调整只改善短时脉冲响应，结构模态仍需建模后重新验证。仿真中持续 `0.2 N·m` pitch 常值负载下，启用观测器的稳态误差为 `-3.2 mrad`，未启用观测器时为 `-81.7 mrad`。如果完全关闭泄漏，长时间保持时可能重新出现缓慢粘滑极限环；泄漏时间常数增大到 `4 s` 以上会缩小稳态残差，同时降低对慢速静摩擦滑动的抑制裕量。
 - 外部冲击期间的预测误差：预测模型没有外部力矩输入，`2 N·m` 脉冲期间 20 步 pitch RMSE 上升到 `28.27 mrad`，脉冲结束后回到毫弧度量级。持续外力不在当前模型内。
 - 目标抬升的末端收敛：目标以 `3 rad/s` 移动，约 `0.15 s` 到达上限；无 GUI 测试中保持 `1.5 s` 后 pitch 误差约 `1.3 mrad`，GUI 测试的 `1.0 s` 保持结束时 pitch 误差约 `12 mrad`。末端收敛受静摩擦突破与观测器带宽限制，延长保持时间会继续减小误差。
 - 求解器收敛：快速目标移动时 L-BFGS 可能用满 `MAX_ITER=12`，损失峰值约 `0.7`，收敛标记比例约 `0.3`；当前实测没有出现损失失控或保护。预热启动对输入噪声敏感，底盘 yaw 角速度与角加速度的低通不能绕过。

@@ -221,6 +221,8 @@ class MpcController(TargetController):
             refinement=mpc_config.REFINEMENT, dt=self.dt)
         self.disturbance_time_constant = float(mpc_config.DISTURBANCE_TIME_CONSTANT)
         self.disturbance_limit = np.asarray(mpc_config.DISTURBANCE_LIMIT, dtype=float)
+        self.disturbance_increment_limit = np.asarray(
+            mpc_config.DISTURBANCE_INCREMENT_LIMIT, dtype=float)
         self.disturbance_leak_time_constant = float(
             mpc_config.DISTURBANCE_LEAK_TIME_CONSTANT)
         self.base_motion_time_constant = float(mpc_config.BASE_MOTION_TIME_CONSTANT)
@@ -295,8 +297,10 @@ class MpcController(TargetController):
             dtype=float)
         gamma = 1.0 - np.exp(-self.dt / self.disturbance_time_constant)
         leak = np.exp(-self.dt / self.disturbance_leak_time_constant)
-        candidate = leak * self.disturbance + gamma * (
-            with_acceleration - without_acceleration)
+        increment = np.clip(gamma * (with_acceleration - without_acceleration),
+                            -self.disturbance_increment_limit,
+                            self.disturbance_increment_limit)
+        candidate = leak * self.disturbance + increment
         self.disturbance = np.clip(candidate, -self.disturbance_limit, self.disturbance_limit)
         self.observer_residual = residual
 

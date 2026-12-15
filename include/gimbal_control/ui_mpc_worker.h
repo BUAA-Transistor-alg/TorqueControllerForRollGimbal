@@ -40,6 +40,8 @@ typedef struct TcrgUiMpcConfig {
     // 产生缓慢的粘滑极限环；取很大值近似关闭泄漏。
     double disturbance_time_constant;
     double disturbance_limit[3];
+    // 扰动估计每拍最大变化量（N·m/拍）；用于抑制手动冲击或力矩饱和时观测器快速饱和后产生的振荡
+    double disturbance_increment_limit[3];
     double disturbance_leak_time_constant;
     // 底盘 yaw 角速度与角加速度模型输入的滤波时间常数（秒）；raw 角加速度噪声可达数十 rad/s²
     double base_motion_time_constant;

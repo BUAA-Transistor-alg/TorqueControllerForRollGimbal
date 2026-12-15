@@ -57,6 +57,7 @@ class UiMpcConfig(ctypes.Structure):
         ("torque_rate_weights", ctypes.c_double * 3),
         ("disturbance_time_constant", ctypes.c_double),
         ("disturbance_limit", ctypes.c_double * 3),
+        ("disturbance_increment_limit", ctypes.c_double * 3),
         ("disturbance_leak_time_constant", ctypes.c_double),
         ("base_motion_time_constant", ctypes.c_double),
         ("angular_velocity_limit", ctypes.c_double),
@@ -144,7 +145,8 @@ def _config_struct() -> UiMpcConfig:
             ("velocity_weights", mpc_config.VELOCITY_WEIGHTS),
             ("torque_weights", mpc_config.TORQUE_WEIGHTS),
             ("torque_rate_weights", mpc_config.TORQUE_RATE_WEIGHTS),
-            ("disturbance_limit", mpc_config.DISTURBANCE_LIMIT)):
+            ("disturbance_limit", mpc_config.DISTURBANCE_LIMIT),
+            ("disturbance_increment_limit", mpc_config.DISTURBANCE_INCREMENT_LIMIT)):
         array = getattr(config, name)
         for index in range(3):
             array[index] = float(value[index])

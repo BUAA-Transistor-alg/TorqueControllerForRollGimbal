@@ -18,8 +18,8 @@ EXPECTED_NAMES = {
     "REAL_PACE_DT", "REFINEMENT", "HORIZON", "MAX_ITER", "TOLERANCE", "TORQUE_LIMIT",
     "ANGLE_WEIGHTS", "VELOCITY_WEIGHTS", "TORQUE_WEIGHTS", "TORQUE_RATE_WEIGHTS",
     "LIMIT_WEIGHTS", "TARGET_BOUNDS", "LIMIT_MARGIN",
-    "DISTURBANCE_TIME_CONSTANT", "DISTURBANCE_LIMIT", "DISTURBANCE_LEAK_TIME_CONSTANT",
-    "BASE_MOTION_TIME_CONSTANT", "ANGULAR_VELOCITY_LIMIT",
+    "DISTURBANCE_TIME_CONSTANT", "DISTURBANCE_LIMIT", "DISTURBANCE_INCREMENT_LIMIT",
+    "DISTURBANCE_LEAK_TIME_CONSTANT", "BASE_MOTION_TIME_CONSTANT", "ANGULAR_VELOCITY_LIMIT",
 }
 
 
@@ -78,6 +78,9 @@ def main() -> None:
             raise RuntimeError("底盘 yaw 运动输入滤波时间常数没有取配置")
         if controller.disturbance_leak_time_constant != config.DISTURBANCE_LEAK_TIME_CONSTANT:
             raise RuntimeError("扰动观测器泄漏时间常数没有取配置")
+        if not np.allclose(controller.disturbance_increment_limit,
+                           config.DISTURBANCE_INCREMENT_LIMIT):
+            raise RuntimeError("扰动观测器变化率限幅没有取配置")
         if not (np.allclose(controller.disturbance, 0.0)
                 and np.allclose(controller.observer_residual, 0.0)):
             raise RuntimeError("扰动观测器初始状态不是零")

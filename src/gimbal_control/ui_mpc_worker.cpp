@@ -109,9 +109,17 @@ bool valid_config(const TcrgUiMpcConfig& config, std::string& message) {
         message = "扰动限幅必须是有限值";
         return false;
     }
+    if (!finite_values(config.disturbance_increment_limit, 3)) {
+        message = "扰动估计变化率限幅必须是有限值";
+        return false;
+    }
     for (int index = 0; index < 3; ++index) {
         if (!(config.disturbance_limit[index] >= 0.0)) {
             message = "扰动限幅不能为负";
+            return false;
+        }
+        if (!(config.disturbance_increment_limit[index] >= 0.0)) {
+            message = "扰动估计变化率限幅不能为负";
             return false;
         }
     }
@@ -498,8 +506,14 @@ void control_loop(TcrgUiMpcWorker* worker) {
             const double leak =
                 std::exp(-measured_dt / worker->config.disturbance_leak_time_constant);
             for (int index = 0; index < 3; ++index) {
-                const double increment =
+                // 变化率限幅：手动冲击、静摩擦突破或力矩饱和时，速度残差对应的力矩残差远大于
+                // 常值失配，观测器若快速跟随会饱和并参与形成极限环；限制每拍增量后保留小信号带宽
+                const double raw_increment =
                     gamma * (with_acceleration[index] - without_acceleration[index]);
+                const double increment =
+                    clamp_value(raw_increment,
+                                -worker->config.disturbance_increment_limit[index],
+                                worker->config.disturbance_increment_limit[index]);
                 worker->disturbance[index] =
                     clamp_value(leak * worker->disturbance[index] + increment,
                                 -worker->config.disturbance_limit[index],
