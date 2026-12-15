@@ -29,7 +29,8 @@ PID 模式与 MPC 模式的目标位置限幅相同：大 yaw 取 ±π，其余�
 MPC 模式使用实车辨识模型（默认 data/roll_locked_model_real.npz，可通过 --mpc-model 指定），并在 3 自由度
 roll 锁定模型上求解固定时域最优控制问题：roll 锁定角固定为 0，只优化大 yaw、小 yaw、pitch，返回的
 roll 力矩为零；仿真后端在 MPC 模式下会自动把 roll 锁定到 0，实车后端不修改机器人服务端的 roll 锁定状态，
-只把 roll 作为锁定角 0 的模型轴并输出零 roll 力矩。代价包含角度跟踪、零目标的速度正则化、
+只把 roll 作为锁定角 0 的模型轴并输出零 roll 力矩。MPC 模型的质量、质心、安装偏置与阻尼取辨识值，
+惯量默认取 CAD 先验（`--mpc-inertia cad`），`--mpc-inertia identified` 可切回纯辨识惯量。代价包含角度跟踪、零目标的速度正则化、
 力矩幅值、力矩变化率与关节软限位，求解器在 C++ 端用反向伴随梯度完成优化；目标位置同样由按键以固定速度
 移动，未来目标由滚动目标序列给出，每拍只新增尾端的当前目标。
 
@@ -78,6 +79,7 @@ from controllers import MpcController, PidController, RlController, TorqueContro
 DEFAULT_POLICY = Path(__file__).resolve().parents[2] / "data" / "rl_final.pt"
 DEFAULT_MPC_MODEL = Path(__file__).resolve().parents[2] / "data" / "roll_locked_model_real.npz"
 MPC_LOCK_ANGLE = 0.0
+MPC_INERTIA = "cad"
 STEP = 0.01  # 仿真步长（100 Hz），与仿真后端一致
 FRAME_DT = STEP
 
@@ -183,8 +185,16 @@ def create_visual_body(shape_id, position, color, mass: float = 0.0) -> int:
     )
 
 
-def load_mpc_model(path: Path) -> gd.TcrgModel:
-    """读取辨识出的 56 维原始参数，构造 MPC 控制器使用的模型。"""
+def load_mpc_model(path: Path, inertia: str = "cad") -> gd.TcrgModel:
+    """读取辨识出的 56 维原始参数，构造 MPC 控制器使用的模型。
+
+    inertia="cad" 时质量、质心、安装偏置与阻尼取辨识值，惯量取 CAD 先验；
+    inertia="identified" 时全部取辨识值。辨识得到的 roll、小 yaw、pitch 惯量比 CAD
+    大一个数量级以上，直接用它们做闭环预测会让 pitch 在松手后进入极限环；惯量改用
+    CAD 先验后实车目标阶跃回中心可以稳定收敛。
+    """
+    if inertia not in ("cad", "identified"):
+        raise ValueError(f"未知的 MPC 惯量来源：{inertia}")
     if not path.exists():
         raise FileNotFoundError(f"MPC 模型文件不存在：{path}")
     with np.load(path) as data:
@@ -195,6 +205,9 @@ def load_mpc_model(path: Path) -> gd.TcrgModel:
         raise ValueError(f"{path} 的 model 形状为 {raw.shape}，需要 (56,)")
     if not np.all(np.isfinite(raw)):
         raise ValueError(f"{path} 的 model 包含非有限值")
+    if inertia == "cad":
+        raw = raw.copy()
+        raw[16:40] = np.asarray(params.INERTIA, dtype=float).reshape(-1)
     return gd.make_model(raw[0:4], raw[4:16].reshape(4, 3),
                          raw[16:40].reshape(4, 6), raw[40:52].reshape(4, 3),
                          raw[52:56])
@@ -205,7 +218,8 @@ class Viewer:
                  target_rate: float | None = None,
                  policy_path: str | None = None, environment=None,
                  terrain: dict | None = None, base: dict | None = None,
-                 mpc_model_path: str | Path | None = None):
+                 mpc_model_path: str | Path | None = None,
+                 mpc_inertia: str = MPC_INERTIA):
         if mode not in ("torque", "pid", "rl", "mpc"):
             raise ValueError("未知模式 %s" % mode)
         self.direct = direct
@@ -258,6 +272,7 @@ class Viewer:
         self.mpc_model_path = (Path(mpc_model_path)
                                if mpc_model_path is not None else DEFAULT_MPC_MODEL)
         self.mpc_lock_angle = MPC_LOCK_ANGLE
+        self.mpc_inertia = mpc_inertia
         self.controllers = {}
         self.observation = None
         self.mode_text_id = -1
@@ -276,7 +291,8 @@ class Viewer:
                 self.controllers["rl"] = RlController(self.target_rate, self.policy_path)
             else:
                 self.controllers["mpc"] = MpcController(
-                    self.target_rate, model=load_mpc_model(self.mpc_model_path),
+                    self.target_rate,
+                    model=load_mpc_model(self.mpc_model_path, self.mpc_inertia),
                     lock_angle=self.mpc_lock_angle)
         return self.controllers[self.mode]
 
@@ -488,6 +504,9 @@ def main() -> int:
     parser.add_argument("--mpc-model", type=Path, default=DEFAULT_MPC_MODEL,
                         help="MPC 模式使用的辨识模型 npz（含 56 维 model 字段），"
                              "默认 data/roll_locked_model_real.npz")
+    parser.add_argument("--mpc-inertia", choices=("cad", "identified"), default=MPC_INERTIA,
+                        help="MPC 模型惯量来源：cad 使用 CAD 先验，identified 使用辨识值；"
+                             "默认 cad")
     parser.add_argument("--lock-roll", action="store_true",
                         help="无界面模式下在中途锁定 roll 轴，末尾解锁，用于自检")
     parser.add_argument("--slope-angle", type=float, default=0.0,
@@ -510,6 +529,7 @@ def main() -> int:
     viewer = Viewer(direct=arguments.direct, mode=arguments.mode,
                     target_rate=arguments.target_rate, policy_path=arguments.policy,
                     environment=environment, mpc_model_path=arguments.mpc_model,
+                    mpc_inertia=arguments.mpc_inertia,
                     terrain={"slope_angle": math.radians(arguments.slope_angle),
                              "slope_direction": math.radians(arguments.slope_direction)},
                     base={"yaw": math.radians(arguments.base_yaw),
