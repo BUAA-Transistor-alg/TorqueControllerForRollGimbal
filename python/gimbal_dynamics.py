@@ -372,6 +372,28 @@ def _bind_roll_locked_mpc() -> None:
         ctypes.POINTER(TcrgMpcInfo),
     ]
     _lib.tcrg_roll_locked_mpc_solve.restype = ctypes.c_int
+    _lib.tcrg_roll_locked_mpc_solve_offset.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(TcrgTerrain),
+        ctypes.POINTER(TcrgBaseState),
+        ctypes.POINTER(TcrgRollLockedState),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(TcrgMpcInfo),
+    ]
+    _lib.tcrg_roll_locked_mpc_solve_offset.restype = ctypes.c_int
+    _lib.tcrg_roll_locked_mpc_solution.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    _lib.tcrg_roll_locked_mpc_solution.restype = ctypes.c_int
+    _lib.tcrg_roll_locked_mpc_set_previous_torque.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_double),
+    ]
+    _lib.tcrg_roll_locked_mpc_set_previous_torque.restype = ctypes.c_int
     _roll_locked_mpc_bound = True
 
 
@@ -1393,11 +1415,14 @@ class RollLockedMpcSolver:
 
     def solve(self, initial: TcrgRollLockedState, terrain: TcrgTerrain, base: TcrgBaseState,
               target_angle: Sequence[Sequence[float]],
-              target_velocity: Sequence[Sequence[float]] | None = None):
+              target_velocity: Sequence[Sequence[float]] | None = None,
+              torque_offset: Sequence[float] | None = None):
         """求解本拍，返回 (力矩[3], 求解信息字典)。
 
         target_angle 形状为 (horizon, 3)，第 k 行为预测第 k+1 拍的目标；
         target_velocity 可以为空，为空时角速度目标取零。
+        torque_offset 为预测区间内恒定的输入扰动，长度 3，可为空；返回的力矩是施加力矩，
+        受 ±torque_limit 约束，预测动力学使用施加力矩加该扰动。
         """
         targets = np.asarray(target_angle, dtype=float)
         if targets.shape != (self.horizon, 3):
@@ -1410,15 +1435,22 @@ class RollLockedMpcSolver:
                 raise ValueError(f"target_velocity 形状必须为 ({self.horizon}, 3)")
             velocity_array = (ctypes.c_double * (self.horizon * 3))(
                 *velocities.reshape(-1).tolist())
+        offset_array = None
+        if torque_offset is not None:
+            offset = np.asarray(torque_offset, dtype=float)
+            if offset.shape != (3,):
+                raise ValueError("torque_offset 形状必须为 (3,)")
+            offset_array = (ctypes.c_double * 3)(*offset.tolist())
         torque = (ctypes.c_double * 3)()
         info = TcrgMpcInfo()
-        result = _lib.tcrg_roll_locked_mpc_solve(
+        result = _lib.tcrg_roll_locked_mpc_solve_offset(
             self._solver,
             ctypes.byref(terrain),
             ctypes.byref(base),
             ctypes.byref(initial),
             target_array,
             velocity_array,
+            offset_array,
             torque,
             ctypes.byref(info),
         )
@@ -1432,6 +1464,22 @@ class RollLockedMpcSolver:
             "projected_gradient": float(info.projected_gradient),
         }
         return np.array([torque[i] for i in range(3)], dtype=float), info_dict
+
+    def solution(self) -> np.ndarray:
+        """返回上一次求解的施加力矩序列，形状 (horizon, 3)。"""
+        values = (ctypes.c_double * (self.horizon * 3))()
+        if _lib.tcrg_roll_locked_mpc_solution(self._solver, values) != 0:
+            raise _error()
+        return np.asarray(values, dtype=float).reshape(self.horizon, 3)
+
+    def set_previous_torque(self, torque: Sequence[float]) -> None:
+        """设置冷启动的上一拍施加力矩并清空热启动历史，用于以模型重力矩初始化首拍。"""
+        values = np.asarray(torque, dtype=float)
+        if values.shape != (3,):
+            raise ValueError("previous torque 形状必须为 (3,)")
+        array = (ctypes.c_double * 3)(*values.tolist())
+        if _lib.tcrg_roll_locked_mpc_set_previous_torque(self._solver, array) != 0:
+            raise _error()
 
     def close(self) -> None:
         if getattr(self, "_solver", None):

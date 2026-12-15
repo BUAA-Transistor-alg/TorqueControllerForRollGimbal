@@ -1,0 +1,842 @@
+#include "gimbal_control/ui_mpc_worker.h"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <fstream>
+#include <iomanip>
+#include <limits>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+thread_local std::string g_last_error;
+
+void set_global_error(const std::string& message) { g_last_error = message; }
+
+double clamp_value(double value, double lower, double upper) {
+    return std::min(std::max(value, lower), upper);
+}
+
+std::array<double, 3> clamp_target(const std::array<double, 3>& value,
+                                   const TcrgUiMpcConfig& config) {
+    std::array<double, 3> result{};
+    for (int index = 0; index < 3; ++index) {
+        result[index] = clamp_value(value[index], config.target_lower[index],
+                                    config.target_upper[index]);
+    }
+    return result;
+}
+
+bool finite_values(const double* values, int count) {
+    for (int index = 0; index < count; ++index) {
+        if (!std::isfinite(values[index])) {
+            return false;
+        }
+    }
+    return true;
+}
+
+TcrgRollLockedMpcConfig solver_config(const TcrgUiMpcConfig& config) {
+    TcrgRollLockedMpcConfig result{};
+    result.horizon = static_cast<std::size_t>(config.horizon);
+    result.step = config.control_dt;
+    result.refinement = config.refinement;
+    result.locked_angle = config.lock_angle;
+    result.max_iter = config.max_iter;
+    result.tolerance = config.tolerance;
+    for (int index = 0; index < 3; ++index) {
+        result.torque_limit[index] = config.torque_limit[index];
+        result.angle_weights[index] = config.angle_weights[index];
+        result.velocity_weights[index] = config.velocity_weights[index];
+        result.torque_weights[index] = config.torque_weights[index];
+        result.torque_rate_weights[index] = config.torque_rate_weights[index];
+        result.limit_weights[index] = config.limit_weights[index];
+        result.limit_lower[index] = config.target_lower[index] - config.limit_margin;
+        result.limit_upper[index] = config.target_upper[index] + config.limit_margin;
+        result.limit_margin[index] = config.limit_margin;
+    }
+    return result;
+}
+
+bool valid_config(const TcrgUiMpcConfig& config, std::string& message) {
+    if (!(config.control_dt > 0.0) || !std::isfinite(config.control_dt)) {
+        message = "控制周期必须是大于 0 的有限值";
+        return false;
+    }
+    if (!(config.target_rate >= 0.0) || !std::isfinite(config.target_rate)) {
+        message = "目标移动速度必须是非负有限值";
+        return false;
+    }
+    if (config.horizon < 1 || config.refinement < 1 || config.max_iter < 1) {
+        message = "预测步数、细化倍数与迭代上限必须为正整数";
+        return false;
+    }
+    if (!(config.tolerance > 0.0) || !std::isfinite(config.tolerance)) {
+        message = "求解收敛阈值必须是大于 0 的有限值";
+        return false;
+    }
+    if (!(config.angular_velocity_limit > 0.0) ||
+        !std::isfinite(config.angular_velocity_limit)) {
+        message = "角速度保护阈值必须是大于 0 的有限值";
+        return false;
+    }
+    if (!(config.disturbance_time_constant > 0.0) ||
+        !std::isfinite(config.disturbance_time_constant)) {
+        message = "扰动观测器时间常数必须是大于 0 的有限值";
+        return false;
+    }
+    if (!(config.disturbance_leak_time_constant > 0.0) ||
+        !std::isfinite(config.disturbance_leak_time_constant)) {
+        message = "扰动观测器泄漏时间常数必须是大于 0 的有限值";
+        return false;
+    }
+    if (!(config.base_motion_time_constant > 0.0) ||
+        !std::isfinite(config.base_motion_time_constant)) {
+        message = "底盘运动输入滤波时间常数必须是大于 0 的有限值";
+        return false;
+    }
+    if (!finite_values(config.disturbance_limit, 3)) {
+        message = "扰动限幅必须是有限值";
+        return false;
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (!(config.disturbance_limit[index] >= 0.0)) {
+            message = "扰动限幅不能为负";
+            return false;
+        }
+    }
+    if (!finite_values(config.torque_limit, 3) || !finite_values(config.target_lower, 3) ||
+        !finite_values(config.target_upper, 3)) {
+        message = "力矩上限与目标范围必须是有限值";
+        return false;
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (!(config.torque_limit[index] > 0.0) ||
+            !(config.target_lower[index] < config.target_upper[index])) {
+            message = "各轴力矩上限必须为正，目标下限必须低于上限";
+            return false;
+        }
+    }
+    return true;
+}
+
+void build_prediction_steps(TcrgUiMpcWorker* worker);
+
+}  // namespace
+
+struct TcrgUiMpcWorker {
+    TcrgUiMpcConfig config{};
+    TcrgModel model{};
+    std::array<std::atomic<int>, 3> directions{};
+    std::atomic<bool> running{false};
+    std::atomic<bool> reset_requested{false};
+
+    TcrgRobot* robot = nullptr;
+    TcrgRollLockedMpc* solver = nullptr;
+    TcrgContext* context = nullptr;
+    double locked_angle = 0.0;
+    std::thread control;
+
+    std::mutex snapshot_mutex;
+    TcrgUiMpcSnapshot snapshot{};
+    std::mutex disturbance_mutex;
+    std::array<double, 3> disturbance_torque{0.0, 0.0, 0.0};
+    std::chrono::steady_clock::time_point disturbance_until{};
+    std::string error;
+    std::string last_error_text;
+
+    std::ofstream log;
+    std::chrono::steady_clock::time_point started_at{};
+    std::chrono::steady_clock::time_point last_tick{};
+
+    std::array<double, 3> target{};
+    // 预测模型中的常数输入扰动估计与最近一次观测器新息（速度残差）
+    std::array<double, 3> disturbance{};
+    std::array<double, 3> observer_residual{};
+    std::array<double, 3> observer_predicted_velocity{};
+    // 上一拍观测状态与场景，用于一步预测的扰动观测器
+    std::array<double, 3> previous_angle{};
+    std::array<double, 3> previous_velocity{};
+    std::array<double, 3> previous_command{};
+    TcrgTerrain previous_terrain{};
+    TcrgBaseState previous_base{};
+    bool have_previous_state = false;
+    // 底盘 yaw 角速度与角加速度模型输入的一阶低通滤波状态
+    double filtered_base_yaw_rate = 0.0;
+    double filtered_base_yaw_acceleration = 0.0;
+    bool base_motion_filter_initialized = false;
+    std::vector<int> prediction_steps;
+};
+
+namespace {
+
+void worker_error(TcrgUiMpcWorker* worker, const std::string& message) {
+    std::lock_guard<std::mutex> lock(worker->snapshot_mutex);
+    worker->error = message;
+    worker->snapshot.error = 1;
+    worker->snapshot.running = 0;
+    std::snprintf(worker->snapshot.message, sizeof(worker->snapshot.message), "%s",
+                  message.c_str());
+}
+
+void write_zero_torque(TcrgUiMpcWorker* worker) {
+    const double zero[4] = {0.0, 0.0, 0.0, 0.0};
+    tcrg_robot_ipc_write_torque(worker->robot, zero);
+}
+
+void write_target_snapshot(TcrgUiMpcWorker* worker, const std::array<double, 3>& target) {
+    std::lock_guard<std::mutex> lock(worker->snapshot_mutex);
+    worker->snapshot.target[0] = target[0];
+    worker->snapshot.target[1] = worker->locked_angle;
+    worker->snapshot.target[2] = target[1];
+    worker->snapshot.target[3] = target[2];
+}
+
+void publish_state(TcrgUiMpcWorker* worker, const TcrgRobotObservation& observation,
+                   const std::array<double, 3>& target, const double torque[4],
+                   const std::array<double, 3>& disturbance,
+                   const std::array<double, 3>& residual, double control_time,
+                   double measured_dt, const TcrgMpcInfo& info,
+                   double base_yaw_rate, double base_yaw_acceleration) {
+    std::lock_guard<std::mutex> lock(worker->snapshot_mutex);
+    for (int joint = 0; joint < 4; ++joint) {
+        worker->snapshot.angle[joint] = observation.angle[joint];
+        worker->snapshot.velocity[joint] = observation.velocity[joint];
+        worker->snapshot.torque[joint] = torque[joint];
+    }
+    worker->snapshot.target[0] = target[0];
+    worker->snapshot.target[1] = worker->locked_angle;
+    worker->snapshot.target[2] = target[1];
+    worker->snapshot.target[3] = target[2];
+    for (int index = 0; index < 3; ++index) {
+        worker->snapshot.disturbance[index] = disturbance[index];
+        worker->snapshot.observer_residual[index] = residual[index];
+    }
+    worker->snapshot.slope_angle = observation.slope_angle;
+    worker->snapshot.slope_direction = observation.slope_direction;
+    worker->snapshot.base_yaw = observation.base_yaw;
+    worker->snapshot.base_yaw_rate = base_yaw_rate;
+    worker->snapshot.base_yaw_acceleration = base_yaw_acceleration;
+    for (int index = 0; index < 3; ++index) {
+        worker->snapshot.base_acceleration[index] = observation.base_acceleration[index];
+    }
+    worker->snapshot.server_time = observation.server_time;
+    worker->snapshot.control_time = control_time;
+    worker->snapshot.measured_dt = measured_dt;
+    worker->snapshot.solver_iterations = info.iterations;
+    worker->snapshot.solver_converged = info.converged;
+    worker->snapshot.solver_loss = info.loss;
+}
+
+// 以当前位形的模型静态重力矩作为 MPC 冷启动的上一拍力矩，避免启动/复位后力矩从零缓慢爬升
+bool seed_static_torque(TcrgUiMpcWorker* worker, const TcrgRobotObservation& observation) {
+    const TcrgTerrain terrain{observation.slope_angle, observation.slope_direction};
+    const TcrgBaseState base{{0.0, 0.0, 0.0}, observation.base_yaw, 0.0, 0.0};
+    const TcrgRollLockedState state{
+        {observation.angle[0], observation.angle[2], observation.angle[3]},
+        {0.0, 0.0, 0.0}};
+    const double zero_acceleration[3] = {0.0, 0.0, 0.0};
+    double torque[3] = {0.0, 0.0, 0.0};
+    if (tcrg_roll_locked_inverse_dynamics(worker->context, &worker->model,
+                                          worker->locked_angle, &terrain, &base, &state,
+                                          zero_acceleration, torque) != 0) {
+        return false;
+    }
+    return tcrg_roll_locked_mpc_set_previous_torque(worker->solver, torque) == 0;
+}
+
+bool handle_reset(TcrgUiMpcWorker* worker, const TcrgRobotObservation& observation) {
+    std::array<double, 3> current{observation.angle[0], observation.angle[2],
+                                  observation.angle[3]};
+    current = clamp_target(current, worker->config);
+    worker->target = current;
+    worker->disturbance = {0.0, 0.0, 0.0};
+    worker->observer_residual = {0.0, 0.0, 0.0};
+    worker->have_previous_state = false;
+    worker->base_motion_filter_initialized = false;
+    tcrg_roll_locked_mpc_reset(worker->solver);
+    if (!seed_static_torque(worker, observation)) {
+        return false;
+    }
+    write_target_snapshot(worker, current);
+    return true;
+}
+
+void build_prediction_steps(TcrgUiMpcWorker* worker) {
+    worker->prediction_steps.clear();
+    const int horizon = worker->config.horizon;
+    const int candidates[3] = {std::min(5, horizon), std::min(10, horizon), horizon};
+    for (int value : candidates) {
+        if (value > 0 &&
+            (worker->prediction_steps.empty() || worker->prediction_steps.back() != value)) {
+            worker->prediction_steps.push_back(value);
+        }
+    }
+}
+
+void write_log_header(TcrgUiMpcWorker* worker) {
+    if (!worker->log.is_open()) {
+        return;
+    }
+    worker->log << "time,measured_dt,server_time,angle0,angle1,angle2,angle3,"
+                   "velocity0,velocity1,velocity2,velocity3,"
+                   "target0,target1,target2,target3,"
+                   "torque0,torque1,torque2,torque3,"
+                   "readback0,readback1,readback2,readback3,"
+                   "disturbance0,disturbance1,disturbance2,"
+                   "observer_residual0,observer_residual1,observer_residual2,"
+                   "observer_pred0,observer_pred1,observer_pred2,"
+                   "slope_angle,slope_direction,base_yaw,"
+                   "base_yaw_rate,base_yaw_acceleration,"
+                   "solver_iterations,solver_converged,solver_loss";
+    for (int step : worker->prediction_steps) {
+        // 预测力矩序列在 horizon 步后的姿态预测，列名用原始关节编号 0/2/3
+        worker->log << ",pred_angle0_" << step << ",pred_angle2_" << step
+                    << ",pred_angle3_" << step;
+    }
+    worker->log << '\n';
+    worker->log.flush();
+}
+
+void write_log_row(TcrgUiMpcWorker* worker, double control_time, double measured_dt,
+                   const TcrgRobotObservation& observation,
+                   const std::array<double, 3>& target, const double torque[4],
+                   const std::array<double, 3>& disturbance,
+                   const std::array<double, 3>& residual,
+                   const std::array<double, 3>& observer_predicted,
+                   const TcrgMpcInfo& info,
+                   const std::vector<std::array<double, 3>>& predicted) {
+    if (!worker->log.is_open()) {
+        return;
+    }
+    worker->log << control_time << ',' << measured_dt << ',' << observation.server_time;
+    for (int joint = 0; joint < 4; ++joint) {
+        worker->log << ',' << observation.angle[joint];
+    }
+    for (int joint = 0; joint < 4; ++joint) {
+        worker->log << ',' << observation.velocity[joint];
+    }
+    worker->log << ',' << target[0] << ',' << worker->locked_angle << ','
+                << target[1] << ',' << target[2];
+    for (int joint = 0; joint < 4; ++joint) {
+        worker->log << ',' << torque[joint];
+    }
+    for (int joint = 0; joint < 4; ++joint) {
+        worker->log << ',' << observation.torque[joint];
+    }
+    for (int index = 0; index < 3; ++index) {
+        worker->log << ',' << disturbance[index];
+    }
+    for (int index = 0; index < 3; ++index) {
+        worker->log << ',' << residual[index];
+    }
+    for (int index = 0; index < 3; ++index) {
+        worker->log << ',' << observer_predicted[index];
+    }
+    worker->log << ',' << observation.slope_angle << ',' << observation.slope_direction
+                << ',' << observation.base_yaw << ',' << observation.base_yaw_rate << ','
+                << observation.base_yaw_acceleration;
+    worker->log << ',' << info.iterations << ',' << (info.converged ? 1 : 0) << ','
+                << info.loss;
+    for (const std::array<double, 3>& point : predicted) {
+        worker->log << ',' << point[0] << ',' << point[1] << ',' << point[2];
+    }
+    worker->log << '\n';
+    worker->log.flush();
+}
+
+void control_loop(TcrgUiMpcWorker* worker) {
+    const auto period =
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(worker->config.control_dt));
+    worker->started_at = std::chrono::steady_clock::now();
+    worker->last_tick = worker->started_at;
+    auto next_tick = worker->started_at;
+    worker->running.store(true);
+    const double dt = worker->config.control_dt;
+
+    while (worker->running.load()) {
+        next_tick += period;
+        const auto tick_start = std::chrono::steady_clock::now();
+        const double measured_dt =
+            std::chrono::duration<double>(tick_start - worker->last_tick).count();
+        worker->last_tick = tick_start;
+        const double control_time =
+            std::chrono::duration<double>(tick_start - worker->started_at).count();
+
+        TcrgRobotObservation observation{};
+        if (tcrg_robot_ipc_update(worker->robot, &observation) != 0) {
+            worker_error(worker, std::string("实车读取失败：") + tcrg_robot_ipc_last_error());
+            write_zero_torque(worker);
+            break;
+        }
+        double peak_velocity = 0.0;
+        for (int joint = 0; joint < 4; ++joint) {
+            peak_velocity = std::max(peak_velocity, std::fabs(observation.velocity[joint]));
+        }
+        if (peak_velocity > worker->config.angular_velocity_limit) {
+            worker_error(worker, "角速度超限保护触发");
+            write_zero_torque(worker);
+            break;
+        }
+        if (worker->reset_requested.exchange(false)) {
+            tcrg_robot_ipc_reset(worker->robot);
+            if (tcrg_robot_ipc_update(worker->robot, &observation) != 0) {
+                worker_error(worker, std::string("复位读取失败：") + tcrg_robot_ipc_last_error());
+                write_zero_torque(worker);
+                break;
+            }
+            if (!handle_reset(worker, observation)) {
+                worker_error(worker, std::string("复位后静态力矩初始化失败：") + tcrg_last_error());
+                write_zero_torque(worker);
+                break;
+            }
+        }
+
+        // 目标移动：方向 * TARGET_RATE * CONTROL_DT
+        std::array<double, 3> next_target = worker->target;
+        for (int index = 0; index < 3; ++index) {
+            const int direction = worker->directions[static_cast<std::size_t>(index)].load();
+            next_target[static_cast<std::size_t>(index)] =
+                clamp_value(next_target[static_cast<std::size_t>(index)] +
+                                static_cast<double>(direction) * worker->config.target_rate * dt,
+                            worker->config.target_lower[index],
+                            worker->config.target_upper[index]);
+        }
+        worker->target = next_target;
+        const std::array<double, 3>& target = worker->target;
+
+        // 底盘 yaw 角速度与角加速度的一阶低通：原始角加速度由差分得到，噪声可达数十 rad/s²，
+        // 直接进入模型会放大预测误差并导致求解器不稳定；滤波后作为模型输入
+        if (!worker->base_motion_filter_initialized) {
+            worker->filtered_base_yaw_rate = observation.base_yaw_rate;
+            worker->filtered_base_yaw_acceleration = observation.base_yaw_acceleration;
+            worker->base_motion_filter_initialized = true;
+        } else {
+            const double alpha =
+                1.0 - std::exp(-measured_dt / worker->config.base_motion_time_constant);
+            worker->filtered_base_yaw_rate +=
+                alpha * (observation.base_yaw_rate - worker->filtered_base_yaw_rate);
+            worker->filtered_base_yaw_acceleration +=
+                alpha * (observation.base_yaw_acceleration -
+                         worker->filtered_base_yaw_acceleration);
+        }
+        const TcrgTerrain terrain{observation.slope_angle, observation.slope_direction};
+        const TcrgBaseState base{{0.0, 0.0, 0.0}, observation.base_yaw,
+                                 worker->filtered_base_yaw_rate,
+                                 worker->filtered_base_yaw_acceleration};
+        const TcrgRollLockedState initial{
+            {observation.angle[0], observation.angle[2], observation.angle[3]},
+            {observation.velocity[0], observation.velocity[2], observation.velocity[3]}};
+
+        // 扰动观测器：用上一拍状态、上一拍施加力矩与当前测量速度更新常数输入扰动。
+        // 使用 worker 自己写入的上一拍指令：MCU 回读存在额外帧延迟，直接使用回读会把执行延迟
+        // 误判为扰动并造成正反馈。
+        if (worker->have_previous_state && measured_dt > 1.0e-6) {
+            std::array<double, 3> effective{};
+            for (int index = 0; index < 3; ++index) {
+                effective[index] =
+                    worker->previous_command[index] + worker->disturbance[index];
+            }
+            const TcrgRollLockedState previous_state{
+                {worker->previous_angle[0], worker->previous_angle[1],
+                 worker->previous_angle[2]},
+                {worker->previous_velocity[0], worker->previous_velocity[1],
+                 worker->previous_velocity[2]}};
+            TcrgRollLockedState predicted{};
+            if (tcrg_roll_locked_forward_step(
+                    worker->context, &worker->model, worker->locked_angle,
+                    &worker->previous_terrain, &worker->previous_base, &previous_state,
+                    effective.data(), measured_dt, worker->config.refinement, &predicted) != 0) {
+                worker_error(worker, std::string("扰动观测器预测失败：") + tcrg_last_error());
+                write_zero_torque(worker);
+                break;
+            }
+            std::array<double, 3> residual{};
+            std::array<double, 3> acceleration{};
+            const double measured_velocity[3] = {observation.velocity[0],
+                                                 observation.velocity[2],
+                                                 observation.velocity[3]};
+            for (int index = 0; index < 3; ++index) {
+                residual[index] = measured_velocity[index] - predicted.velocity[index];
+                acceleration[index] = residual[index] / measured_dt;
+                worker->observer_predicted_velocity[index] = predicted.velocity[index];
+            }
+            // M(q) * a_res = inv_dyn(q, v=0, a_res) - inv_dyn(q, v=0, 0)
+            TcrgRollLockedState current_static = initial;
+            for (int index = 0; index < 3; ++index) {
+                current_static.velocity[index] = 0.0;
+            }
+            const double zero_acceleration[3] = {0.0, 0.0, 0.0};
+            double with_acceleration[3] = {0.0, 0.0, 0.0};
+            double without_acceleration[3] = {0.0, 0.0, 0.0};
+            if (tcrg_roll_locked_inverse_dynamics(
+                    worker->context, &worker->model, worker->locked_angle, &terrain, &base,
+                    &current_static, acceleration.data(), with_acceleration) != 0 ||
+                tcrg_roll_locked_inverse_dynamics(
+                    worker->context, &worker->model, worker->locked_angle, &terrain, &base,
+                    &current_static, zero_acceleration, without_acceleration) != 0) {
+                worker_error(worker,
+                             std::string("扰动观测器质量矩阵求值失败：") + tcrg_last_error());
+                write_zero_torque(worker);
+                break;
+            }
+            const double gamma =
+                1.0 - std::exp(-measured_dt / worker->config.disturbance_time_constant);
+            // 泄漏项：静止时静摩擦使常值扰动不可观，泄漏把估计缓慢拉向 0，避免其漂移到
+            // 静摩擦边界后形成缓慢的粘滑极限环
+            const double leak =
+                std::exp(-measured_dt / worker->config.disturbance_leak_time_constant);
+            for (int index = 0; index < 3; ++index) {
+                const double increment =
+                    gamma * (with_acceleration[index] - without_acceleration[index]);
+                worker->disturbance[index] =
+                    clamp_value(leak * worker->disturbance[index] + increment,
+                                -worker->config.disturbance_limit[index],
+                                worker->config.disturbance_limit[index]);
+            }
+            worker->observer_residual = residual;
+        }
+
+        // 预测目标：当前目标在预测区间内保持常值
+        const int horizon = worker->config.horizon;
+        std::vector<double> predictions(static_cast<std::size_t>(horizon) * 3, 0.0);
+        for (int step = 0; step < horizon; ++step) {
+            for (int joint = 0; joint < 3; ++joint) {
+                predictions[static_cast<std::size_t>(step * 3 + joint)] =
+                    target[static_cast<std::size_t>(joint)];
+            }
+        }
+        const double torque_offset[3] = {worker->disturbance[0], worker->disturbance[1],
+                                         worker->disturbance[2]};
+        double torque3[3] = {0.0, 0.0, 0.0};
+        TcrgMpcInfo info{};
+        if (tcrg_roll_locked_mpc_solve_offset(worker->solver, &terrain, &base, &initial,
+                                              predictions.data(), nullptr, torque_offset,
+                                              torque3, &info) != 0) {
+            worker_error(worker, std::string("MPC 求解失败：") + tcrg_last_error());
+            write_zero_torque(worker);
+            break;
+        }
+        for (int index = 0; index < 3; ++index) {
+            torque3[index] = clamp_value(torque3[index], -worker->config.torque_limit[index],
+                                         worker->config.torque_limit[index]);
+        }
+
+        // 记录当前解的预测轨迹：按求解器给出的施加力矩序列加扰动做前向仿真
+        std::vector<std::array<double, 3>> predicted(worker->prediction_steps.size());
+        if (worker->log.is_open()) {
+            std::vector<double> commands(static_cast<std::size_t>(horizon) * 3, 0.0);
+            if (tcrg_roll_locked_mpc_solution(worker->solver, commands.data()) != 0) {
+                worker_error(worker, std::string("读取 MPC 解失败：") + tcrg_last_error());
+                write_zero_torque(worker);
+                break;
+            }
+            TcrgRollLockedState predicted_state = initial;
+            std::size_t next_prediction = 0;
+            bool prediction_failed = false;
+            for (int step = 1; step <= horizon && next_prediction < predicted.size(); ++step) {
+                double effective[3] = {0.0, 0.0, 0.0};
+                for (int joint = 0; joint < 3; ++joint) {
+                    effective[joint] =
+                        commands[static_cast<std::size_t>((step - 1) * 3 + joint)] +
+                        torque_offset[joint];
+                }
+                TcrgRollLockedState next_state{};
+                if (tcrg_roll_locked_forward_step(
+                        worker->context, &worker->model, worker->locked_angle, &terrain, &base,
+                        &predicted_state, effective, dt, worker->config.refinement,
+                        &next_state) != 0) {
+                    worker_error(worker,
+                                 std::string("预测轨迹前向仿真失败：") + tcrg_last_error());
+                    write_zero_torque(worker);
+                    prediction_failed = true;
+                    break;
+                }
+                predicted_state = next_state;
+                while (next_prediction < predicted.size() &&
+                       worker->prediction_steps[next_prediction] == step) {
+                    predicted[next_prediction] = {predicted_state.angle[0],
+                                                  predicted_state.angle[1],
+                                                  predicted_state.angle[2]};
+                    ++next_prediction;
+                }
+            }
+            if (prediction_failed) {
+                break;
+            }
+        }
+
+        double torque4[4] = {torque3[0], 0.0, torque3[1], torque3[2]};
+        {
+            std::lock_guard<std::mutex> lock(worker->disturbance_mutex);
+            if (std::chrono::steady_clock::now() < worker->disturbance_until) {
+                torque4[0] += worker->disturbance_torque[0];
+                torque4[2] += worker->disturbance_torque[1];
+                torque4[3] += worker->disturbance_torque[2];
+            }
+        }
+        if (tcrg_robot_ipc_write_torque(worker->robot, torque4) != 0) {
+            worker_error(worker, std::string("实车力矩写入失败：") + tcrg_robot_ipc_last_error());
+            break;
+        }
+        write_log_row(worker, control_time, measured_dt, observation, target, torque4,
+                      worker->disturbance, worker->observer_residual,
+                      worker->observer_predicted_velocity, info, predicted);
+        publish_state(worker, observation, target, torque4, worker->disturbance,
+                      worker->observer_residual, control_time, measured_dt, info,
+                      worker->filtered_base_yaw_rate,
+                      worker->filtered_base_yaw_acceleration);
+
+        // 保存本拍观测与场景，供下一拍扰动观测器使用
+        worker->previous_angle = {observation.angle[0], observation.angle[2],
+                                  observation.angle[3]};
+        worker->previous_velocity = {observation.velocity[0], observation.velocity[2],
+                                     observation.velocity[3]};
+        worker->previous_terrain = terrain;
+        worker->previous_base = base;
+        worker->previous_command = {torque3[0], torque3[1], torque3[2]};
+        worker->have_previous_state = true;
+
+        const auto after = std::chrono::steady_clock::now();
+        if (next_tick + period < after) {
+            next_tick = after;
+        }
+        // 最后 2 ms 自旋，避免 GUI 渲染存在时 sleep_until 的唤醒延迟把控制周期拉长
+        const auto spin_from =
+            next_tick - std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                            std::chrono::milliseconds(2));
+        if (spin_from > after) {
+            std::this_thread::sleep_until(spin_from);
+        }
+        while (std::chrono::steady_clock::now() < next_tick) {
+            std::this_thread::yield();
+        }
+    }
+    worker->running.store(false);
+    std::lock_guard<std::mutex> lock(worker->snapshot_mutex);
+    worker->snapshot.running = 0;
+}
+
+}  // namespace
+
+extern "C" {
+
+TcrgUiMpcWorker* tcrg_ui_mpc_worker_create(const TcrgModel* model,
+                                           const TcrgUiMpcConfig* config,
+                                           const char* shm_name, double sample_timeout,
+                                           const char* log_path) {
+    if (model == nullptr || config == nullptr || shm_name == nullptr) {
+        set_global_error("模型、配置与共享内存名字不能为空");
+        return nullptr;
+    }
+    std::string message;
+    if (!valid_config(*config, message)) {
+        set_global_error(message);
+        return nullptr;
+    }
+    if (!(sample_timeout > 0.0) || !std::isfinite(sample_timeout)) {
+        set_global_error("采样超时阈值必须为正数");
+        return nullptr;
+    }
+    TcrgUiMpcWorker* worker = new TcrgUiMpcWorker();
+    worker->config = *config;
+    worker->model = *model;
+    for (int index = 0; index < 3; ++index) {
+        worker->directions[static_cast<std::size_t>(index)].store(0);
+    }
+    worker->snapshot.running = 1;
+    try {
+        worker->robot = tcrg_robot_ipc_create(shm_name, sample_timeout);
+        if (worker->robot == nullptr) {
+            throw std::runtime_error(std::string("创建实车句柄失败：") +
+                                     tcrg_robot_ipc_last_error());
+        }
+        worker->context = tcrg_context_create(1);
+        if (worker->context == nullptr) {
+            throw std::runtime_error(std::string("创建预测上下文失败：") + tcrg_last_error());
+        }
+        const double zero[4] = {0.0, 0.0, 0.0, 0.0};
+        tcrg_robot_ipc_reset(worker->robot);
+        if (tcrg_robot_ipc_write_torque(worker->robot, zero) != 0) {
+            throw std::runtime_error(std::string("写入初始零力矩失败：") +
+                                     tcrg_robot_ipc_last_error());
+        }
+        TcrgRobotObservation observation{};
+        if (tcrg_robot_ipc_update(worker->robot, &observation) != 0) {
+            throw std::runtime_error(std::string("读取初始状态失败：") +
+                                     tcrg_robot_ipc_last_error());
+        }
+        // 实车 roll 锁定角取 reset 后首帧的滚转角，并开启 IPC roll 固定模式，
+        // 使模型锁定角、观测一致性与实车机械锁定角一致
+        const double locked_angle = observation.angle[1];
+        if (!std::isfinite(locked_angle)) {
+            throw std::runtime_error("初始 roll 角不是有限值");
+        }
+        if (tcrg_robot_ipc_set_roll_lock(worker->robot, locked_angle) != 0) {
+            throw std::runtime_error(std::string("开启 roll 固定模式失败：") +
+                                     tcrg_robot_ipc_last_error());
+        }
+        if (tcrg_robot_ipc_update(worker->robot, &observation) != 0) {
+            throw std::runtime_error(std::string("roll 固定后读取初始状态失败：") +
+                                     tcrg_robot_ipc_last_error());
+        }
+        worker->locked_angle = locked_angle;
+        worker->config.lock_angle = locked_angle;
+        build_prediction_steps(worker);
+        const TcrgRollLockedMpcConfig solver_cfg = solver_config(worker->config);
+        worker->solver = tcrg_roll_locked_mpc_create(&worker->model, &solver_cfg);
+        if (worker->solver == nullptr) {
+            throw std::runtime_error(std::string("创建三自由度 MPC 失败：") + tcrg_last_error());
+        }
+        for (int joint = 0; joint < 4; ++joint) {
+            worker->snapshot.angle[joint] = observation.angle[joint];
+            worker->snapshot.velocity[joint] = observation.velocity[joint];
+        }
+        std::array<double, 3> initial_target{observation.angle[0], observation.angle[2],
+                                             observation.angle[3]};
+        initial_target = clamp_target(initial_target, worker->config);
+        worker->target = initial_target;
+        worker->disturbance = {0.0, 0.0, 0.0};
+        worker->observer_residual = {0.0, 0.0, 0.0};
+        worker->have_previous_state = false;
+        worker->base_motion_filter_initialized = false;
+        if (!seed_static_torque(worker, observation)) {
+            throw std::runtime_error(std::string("初始静态力矩初始化失败：") + tcrg_last_error());
+        }
+        write_target_snapshot(worker, initial_target);
+        if (log_path != nullptr && log_path[0] != '\0') {
+            worker->log.open(log_path, std::ios::out | std::ios::trunc);
+            if (!worker->log.is_open()) {
+                throw std::runtime_error(std::string("无法打开轨迹日志：") + log_path);
+            }
+            worker->log << std::setprecision(10);
+            write_log_header(worker);
+        }
+        worker->control = std::thread(control_loop, worker);
+    } catch (const std::exception& error) {
+        if (worker->control.joinable()) {
+            worker->control.join();
+        }
+        if (worker->solver != nullptr) {
+            tcrg_roll_locked_mpc_destroy(worker->solver);
+        }
+        if (worker->context != nullptr) {
+            tcrg_context_destroy(worker->context);
+        }
+        if (worker->robot != nullptr) {
+            tcrg_robot_ipc_destroy(worker->robot);
+        }
+        delete worker;
+        set_global_error(error.what());
+        return nullptr;
+    }
+    return worker;
+}
+
+void tcrg_ui_mpc_worker_destroy(TcrgUiMpcWorker* worker) {
+    if (worker == nullptr) {
+        return;
+    }
+    worker->running.store(false);
+    if (worker->control.joinable()) {
+        worker->control.join();
+    }
+    if (worker->robot != nullptr) {
+        write_zero_torque(worker);
+    }
+    if (worker->solver != nullptr) {
+        tcrg_roll_locked_mpc_destroy(worker->solver);
+    }
+    if (worker->context != nullptr) {
+        tcrg_context_destroy(worker->context);
+    }
+    if (worker->robot != nullptr) {
+        tcrg_robot_ipc_destroy(worker->robot);
+    }
+    delete worker;
+}
+
+int tcrg_ui_mpc_worker_reset(TcrgUiMpcWorker* worker) {
+    if (worker == nullptr) {
+        set_global_error("MPC 工作线程句柄为空");
+        return 1;
+    }
+    worker->reset_requested.store(true);
+    return 0;
+}
+
+int tcrg_ui_mpc_worker_set_inputs(TcrgUiMpcWorker* worker, const int directions[3]) {
+    if (worker == nullptr || directions == nullptr) {
+        set_global_error("MPC 工作线程句柄或输入为空");
+        return 1;
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (directions[index] < -1 || directions[index] > 1) {
+            set_global_error("目标移动方向只能是 -1、0、1");
+            return 1;
+        }
+    }
+    for (int index = 0; index < 3; ++index) {
+        worker->directions[static_cast<std::size_t>(index)].store(directions[index]);
+    }
+    return 0;
+}
+
+int tcrg_ui_mpc_worker_inject_torque(TcrgUiMpcWorker* worker, const double torque[3],
+                                      double seconds) {
+    if (worker == nullptr || torque == nullptr) {
+        set_global_error("MPC 工作线程句柄或扰动为空");
+        return 1;
+    }
+    if (!(seconds > 0.0) || !std::isfinite(seconds)) {
+        set_global_error("扰动持续时间必须是大于 0 的有限值");
+        return 1;
+    }
+    for (int index = 0; index < 3; ++index) {
+        if (!std::isfinite(torque[index])) {
+            set_global_error("扰动力矩包含非有限值");
+            return 1;
+        }
+    }
+    std::lock_guard<std::mutex> lock(worker->disturbance_mutex);
+    for (int index = 0; index < 3; ++index) {
+        worker->disturbance_torque[static_cast<std::size_t>(index)] = torque[index];
+    }
+    worker->disturbance_until =
+        std::chrono::steady_clock::now() +
+        std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+            std::chrono::duration<double>(seconds));
+    return 0;
+}
+
+int tcrg_ui_mpc_worker_snapshot(TcrgUiMpcWorker* worker, TcrgUiMpcSnapshot* snapshot) {
+    if (worker == nullptr || snapshot == nullptr) {
+        set_global_error("MPC 工作线程句柄或快照为空");
+        return 1;
+    }
+    std::lock_guard<std::mutex> lock(worker->snapshot_mutex);
+    *snapshot = worker->snapshot;
+    return 0;
+}
+
+const char* tcrg_ui_mpc_worker_last_error(const TcrgUiMpcWorker* worker) {
+    if (worker == nullptr) {
+        return g_last_error.c_str();
+    }
+    std::lock_guard<std::mutex> lock(const_cast<TcrgUiMpcWorker*>(worker)->snapshot_mutex);
+    const_cast<TcrgUiMpcWorker*>(worker)->last_error_text = worker->error;
+    return const_cast<TcrgUiMpcWorker*>(worker)->last_error_text.c_str();
+}
+
+}  // extern "C"

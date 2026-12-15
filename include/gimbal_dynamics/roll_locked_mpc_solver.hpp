@@ -50,12 +50,30 @@ public:
     const std::vector<roll_locked::Vector3>& solution() const { return solution_; }
     const RollLockedConfig& config() const { return config_; }
 
+    // 设置冷启动的上一拍施加力矩（例如初始位形的模型重力矩），使首拍变化率罚项从该值展开；
+    // 同时清空热启动历史，下一次求解从该力矩铺满预测区间开始。
+    void set_previous_torque(const roll_locked::Vector3& torque) {
+        previous_torque_ = torque;
+        have_solution_ = false;
+    }
+
     // 求解本拍；target_angle 与 target_velocity 长度为 horizon，velocity 为空表示目标为零。
     roll_locked::Vector3 solve(const roll_locked::StateT& initial, const Terrain& terrain,
                                const BaseState& base,
                                const roll_locked::Vector3* target_angle,
                                const roll_locked::Vector3* target_velocity,
-                               InfoT<Real>* info);
+                               InfoT<Real>* info) {
+        return solve(initial, terrain, base, target_angle, target_velocity, nullptr, info);
+    }
+
+    // 带常数输入扰动 offset 的求解：决策变量与返回值仍是施加力矩 u（受 ±torque_limit 约束），
+    // 预测动力学与代价中的实际力矩使用 u + offset，上一拍力矩按上一拍施加力矩加当前 offset 计算。
+    // offset 为空等价于零扰动。
+    roll_locked::Vector3 solve(const roll_locked::StateT& initial, const Terrain& terrain,
+                               const BaseState& base,
+                               const roll_locked::Vector3* target_angle,
+                               const roll_locked::Vector3* target_velocity,
+                               const roll_locked::Vector3* torque_offset, InfoT<Real>* info);
 
 private:
     void validate_config() const;
@@ -108,10 +126,14 @@ inline void RollLockedSolver::validate_config() const {
 inline roll_locked::Vector3 RollLockedSolver::solve(
     const roll_locked::StateT& initial, const Terrain& terrain, const BaseState& base,
     const roll_locked::Vector3* target_angle, const roll_locked::Vector3* target_velocity,
-    InfoT<Real>* info) {
+    const roll_locked::Vector3* torque_offset, InfoT<Real>* info) {
     if (target_angle == nullptr) {
         throw std::invalid_argument("MPC 目标角度不能为空");
     }
+    const roll_locked::Vector3 offset =
+        torque_offset == nullptr ? roll_locked::Vector3::zero() : *torque_offset;
+    // 上一拍施加力矩加上当前 offset 得到上一拍预测使用的有效力矩
+    const roll_locked::Vector3 previous_effective = previous_torque_ + offset;
     const std::size_t count = config_.horizon;
     const std::size_t dimensions = count * 3;
     const roll_locked::Vector3& limit = config_.torque_limit;
@@ -136,13 +158,15 @@ inline roll_locked::Vector3 RollLockedSolver::solve(
     const auto evaluate = [&](const std::vector<Real>& values,
                               std::vector<Real>& output_gradient) {
         for (std::size_t step = 0; step < count; ++step) {
+            // 预测中的实际力矩 = 施加力矩 + 常数输入扰动
             torques[step] = roll_locked::Vector3::from(
-                values[step * 3], values[step * 3 + 1], values[step * 3 + 2]);
+                values[step * 3] + offset[0], values[step * 3 + 1] + offset[1],
+                values[step * 3 + 2] + offset[2]);
         }
         roll_locked::LossSpecT loss = config_.loss;
         loss.target_angle = target_angle;
         loss.target_velocity = target_velocity;
-        loss.previous_torque = &previous_torque_;
+        loss.previous_torque = &previous_effective;
         roll_locked::ForwardInputT input;
         input.model = model_;
         input.locked_angle = config_.locked_angle;

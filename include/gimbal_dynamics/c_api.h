@@ -304,6 +304,26 @@ int tcrg_roll_locked_mpc_solve(TcrgRollLockedMpc* solver, const TcrgTerrain* ter
                                const double* target_angle, const double* target_velocity,
                                double torque[3], TcrgMpcInfo* info);
 
+// 带常数输入扰动的求解：target_angle / target_velocity 含义同上；torque_offset 为预测区间内
+// 恒定的扰动或未建模力矩（长度 3，可为空，空等价于零）。决策变量与写回的 torque 为施加力矩 u，
+// 受 ±torque_limit 约束；预测动力学与代价使用有效力矩 u + torque_offset，
+// 变化率参考上一拍施加力矩加当前 offset。返回的 u 可直接写入执行机构。
+int tcrg_roll_locked_mpc_solve_offset(TcrgRollLockedMpc* solver, const TcrgTerrain* terrain,
+                                      const TcrgBaseState* base,
+                                      const TcrgRollLockedState* initial,
+                                      const double* target_angle,
+                                      const double* target_velocity,
+                                      const double* torque_offset, double torque[3],
+                                      TcrgMpcInfo* info);
+
+// 读取上一次求解的施加力矩序列，长度 horizon*3，第 k 行为第 k 拍施加力矩 u；未求解时为 0。
+// 用于预测轨迹记录与诊断，不改变求解器内部状态。
+int tcrg_roll_locked_mpc_solution(const TcrgRollLockedMpc* solver, double* torque);
+
+// 设置冷启动的上一拍施加力矩（长度 3），并清空热启动历史；用于以初始位形的模型重力矩作为
+// 首拍变化率参考，避免启动时力矩从零缓慢爬升造成跌落。
+int tcrg_roll_locked_mpc_set_previous_torque(TcrgRollLockedMpc* solver, const double torque[3]);
+
 // 40 个惯性基参数（每个刚体 m、h、I_o 的 10 个分量）与 4 个阻尼参数的
 // 逆动力学基矩阵。basis 的行顺序为 4 个关节力矩，列顺序为 44 个参数。
 int tcrg_inertial_basis(const TcrgContext* context, const TcrgModel* model,

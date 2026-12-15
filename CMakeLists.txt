@@ -145,6 +145,17 @@ if(GIMBAL_DYNAMICS_BUILD_ROBOT_IPC)
     target_compile_options(robot_ipc_c PRIVATE -Wall -Wextra)
     set_target_properties(robot_ipc_c PROPERTIES OUTPUT_NAME robot_ipc)
 
+    add_library(gimbal_control SHARED src/gimbal_control/ui_mpc_worker.cpp)
+    target_include_directories(gimbal_control PUBLIC include)
+    target_link_libraries(gimbal_control PRIVATE gimbal_dynamics_c robot_ipc_c Threads::Threads)
+    target_compile_options(gimbal_control PRIVATE -Wall -Wextra)
+    set_target_properties(gimbal_control PROPERTIES OUTPUT_NAME gimbal_control)
+
+    add_executable(gimbal_control_service src/gimbal_control/ui_mpc_service.cpp)
+    target_include_directories(gimbal_control_service PRIVATE include)
+    target_link_libraries(gimbal_control_service PRIVATE gimbal_control Threads::Threads)
+    target_compile_options(gimbal_control_service PRIVATE -Wall -Wextra)
+
     if(GIMBAL_DYNAMICS_BUILD_TESTS)
         add_executable(robot_pose_check tests/robot_pose_check.cpp src/robot_ipc/chassis_pose.cpp)
         target_include_directories(robot_pose_check PRIVATE include)

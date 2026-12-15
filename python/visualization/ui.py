@@ -28,15 +28,17 @@ mpc/ui_mpc_config.py 的 TARGET_BOUNDS 给出，roll 目标固定为锁定角。
 的 142 维观测布局输出归一化动作，再乘以标称电机力矩系数得到力矩。
 
 MPC 模式使用实车辨识模型（默认模型路径取 mpc/ui_mpc_config.py 的 MODEL_PATH，可通过 --mpc-model 指定），
-并在 3 自由度 roll 锁定模型上求解固定时域最优控制问题：roll 锁定角取配置的 LOCK_ANGLE（默认 0），
-只优化大 yaw、小 yaw、pitch，返回的 roll 力矩为零；仿真后端在 MPC 模式下会自动把 roll 锁定到该角度，
-实车后端不修改机器人服务端的 roll 锁定状态，只把 roll 作为锁定角的模型轴并输出零 roll 力矩。MPC 模型的质量、
-质心、安装偏置与阻尼取辨识值，惯量来源默认取配置的 INERTIA_SOURCE（cad 时用 CAD 先验），`--mpc-inertia identified`
-可切回纯辨识惯量。代价包含角度跟踪、零目标的速度正则化、
-力矩幅值、力矩变化率与关节软限位，求解器在 C++ 端用反向伴随梯度完成优化；目标位置同样由按键以固定速度
-移动，未来目标由滚动目标序列给出，每拍只新增尾端的当前目标。界面默认 MPC 的全部控制参数（模型路径、
-惯量来源、锁定角、目标速度、步长、时域、迭代上限、收敛阈值、力矩上限、代价权重、软限位、目标限幅与
-积分项与 pitch 力矩偏置）集中在 mpc/ui_mpc_config.py。
+并在 3 自由度 roll 锁定模型上求解固定时域最优控制问题：仿真后端把 roll 锁定到配置的 LOCK_ANGLE，
+只优化大 yaw、小 yaw、pitch，返回的 roll 力矩为零；实车 C++ worker 以首帧观测的 roll 角作为锁定角并开启
+IPC roll 固定模式，使模型锁定角与实车机械锁定角一致。MPC 模型的质量、质心、安装偏置与阻尼取辨识值，
+惯量来源默认取配置的 INERTIA_SOURCE（cad 时用 CAD 先验），`--mpc-inertia identified` 可切回纯辨识惯量。
+代价包含角度跟踪、零目标的速度正则化、力矩幅值、力矩变化率与关节软限位，求解器在 C++ 端用反向伴随梯度
+完成优化；目标位置由按键以固定速度移动，预测区间内的目标取当前目标常值。控制器使用单一权重组，不含
+积分项、固定力矩偏置或高低目标权重切换；模型失配与摩擦由预测模型中的常数输入扰动状态补偿，扰动由一步
+预测速度残差观测并带泄漏时间常数，预测模型使用有效力矩 u+d；底盘 yaw 角速度与角加速度经一阶低通后作为
+模型输入，启动与复位时用当前位形的模型静态重力矩初始化首拍力矩。界面默认 MPC 的全部控制参数（模型路径、
+惯量来源、锁定角、目标速度、步长、时域、迭代上限、收敛阈值、力矩上限、代价权重、软限位、目标限幅、
+扰动观测器时间常数、泄漏时间常数、各轴限幅与底盘运动滤波时间常数）集中在 mpc/ui_mpc_config.py。
 
 界面按观测中的坡度、坡向与底盘 yaw 计算底盘姿态 R0 = R_G R_z(ψ)，地面、基座与四个刚体都画在
 该姿态下。仿真后端可在启动时设置坡度、坡向、底盘 yaw 与参考点加速度；实机后端每个控制拍用头部
@@ -70,6 +72,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import argparse
 import math
+import threading
 import time
 
 import numpy as np
@@ -79,6 +82,7 @@ import gimbal_dynamics as gd
 import params
 from backend import make_simulation_env
 from controllers import MpcController, PidController, RlController, TorqueController
+from cpp_mpc import CppMpcController, CppMpcEnvironment
 from mpc import ui_mpc_config as mpc_config
 
 DEFAULT_POLICY = Path(__file__).resolve().parents[2] / "data" / "rl_final.pt"
@@ -223,7 +227,8 @@ class Viewer:
                  policy_path: str | None = None, environment=None,
                  terrain: dict | None = None, base: dict | None = None,
                  mpc_model_path: str | Path | None = None,
-                 mpc_inertia: str | None = None):
+                 mpc_inertia: str | None = None,
+                 log_path: str | Path | None = None):
         if mode not in ("torque", "pid", "rl", "mpc"):
             raise ValueError("未知模式 %s" % mode)
         self.direct = direct
@@ -260,6 +265,7 @@ class Viewer:
         self.axis_ids = [-1, -1, -1, -1]
 
         self.env = make_simulation_env() if environment is None else environment
+        self.cpp_mpc = getattr(self.env, "mpc_worker", None) is not None
         self.lock_available = bool(getattr(self.env, "supports_roll_lock", False))
         self.base_acceleration_available = bool(
             getattr(self.env, "supports_base_acceleration", True))
@@ -278,6 +284,13 @@ class Viewer:
         self.mpc_lock_angle = mpc_config.LOCK_ANGLE
         self.mpc_inertia = (mpc_inertia if mpc_inertia is not None
                             else mpc_config.INERTIA_SOURCE)
+        self.log_path = Path(log_path) if log_path is not None else None
+        self._trace = {key: [] for key in ("time", "frame_dt", "angle", "velocity",
+                                           "target", "torque", "disturbance", "mode")}
+        self._last_control_time = None
+        self._control_lock = threading.RLock()
+        self._control_thread = None
+        self._control_running = False
         self.controllers = {}
         self.observation = None
         self.mode_text_id = -1
@@ -294,6 +307,8 @@ class Viewer:
                     real=not getattr(self.env, "supports_base_acceleration", True))
             elif self.mode == "rl":
                 self.controllers["rl"] = RlController(self.target_rate, self.policy_path)
+            elif self.cpp_mpc:
+                self.controllers["mpc"] = CppMpcController(self.env.mpc_worker)
             else:
                 self.controllers["mpc"] = MpcController(
                     model=load_mpc_model(self.mpc_model_path, self.mpc_inertia),
@@ -370,18 +385,23 @@ class Viewer:
             if key in (27, ord("q")):
                 return False
             if key == ord("r") and (event & p.KEY_WAS_TRIGGERED):
-                self.reset()
+                with self._control_lock:
+                    self.reset()
+                continue
+            if key == ord("m") and (event & p.KEY_WAS_TRIGGERED) and self.cpp_mpc:
                 continue
             if key == ord("m") and (event & p.KEY_WAS_TRIGGERED):
-                self.pressed.clear()
-                modes = ("torque", "pid", "rl", "mpc")
-                self.mode = modes[(modes.index(self.mode) + 1) % len(modes)]
-                self._lock_roll_for_mpc()
-                self.controller().reset(self.observation)
-                self._enforce_roll_target()
+                with self._control_lock:
+                    self.pressed.clear()
+                    modes = ("torque", "pid", "rl", "mpc")
+                    self.mode = modes[(modes.index(self.mode) + 1) % len(modes)]
+                    self._lock_roll_for_mpc()
+                    self.controller().reset(self.observation)
+                    self._enforce_roll_target()
                 continue
             if key == ord("l") and (event & p.KEY_WAS_TRIGGERED):
-                self.toggle_roll_lock()
+                with self._control_lock:
+                    self.toggle_roll_lock()
                 continue
             if key in KEY_JOINT:
                 if event & p.KEY_WAS_RELEASED:
@@ -390,12 +410,48 @@ class Viewer:
                     self.pressed.add(key)
         return True
 
-    def advance(self) -> None:
+    def _advance_control(self) -> None:
         controller = self.controller()
         self._enforce_roll_target()
+        now = time.perf_counter()
+        frame_dt = (STEP if self._last_control_time is None
+                    else now - self._last_control_time)
+        self._last_control_time = now
         torque = controller.command(self.observation, self.inputs(), STEP)
+        observation_before = self.observation
         self.observation = self.env.step({"torque": torque})
+        self._trace["time"].append(now)
+        self._trace["frame_dt"].append(frame_dt)
+        self._trace["angle"].append(np.asarray(observation_before["angle"], dtype=float))
+        self._trace["velocity"].append(np.asarray(observation_before["velocity"], dtype=float))
+        self._trace["target"].append(np.asarray(getattr(controller, "target", [0.0] * 4), dtype=float))
+        self._trace["torque"].append(np.asarray(torque, dtype=float))
+        self._trace["disturbance"].append(np.asarray(getattr(controller, "disturbance", np.zeros(3)), dtype=float))
+        self._trace["mode"].append(self.mode)
+
+    def advance(self) -> None:
+        with self._control_lock:
+            self._advance_control()
         self.update_visuals()
+
+    def start_control_loop(self) -> None:
+        if self._control_thread is not None:
+            return
+        if hasattr(self.env, "_pace"):
+            self.env.dt = float(mpc_config.REAL_PACE_DT)
+        self._control_running = True
+        self._control_thread = threading.Thread(
+            target=self._control_loop, name="gimbal-control", daemon=True)
+        self._control_thread.start()
+
+    def _control_loop(self) -> None:
+        while self._control_running:
+            with self._control_lock:
+                if not self._control_running:
+                    break
+                self._advance_control()
+            if not hasattr(self.env, "_pace"):
+                time.sleep(FRAME_DT)
 
     def update_visuals(self) -> None:
         angles = [float(value) for value in self.observation["angle"]]
@@ -483,10 +539,39 @@ class Viewer:
         if not self.direct:
             if not self.handle_keyboard():
                 raise KeyboardInterrupt
+        if self._control_thread is not None:
+            self.update_visuals()
+            p.stepSimulation()
+            return
         self.advance()
         p.stepSimulation()
 
     def close(self) -> None:
+        self._control_running = False
+        if self._control_thread is not None:
+            self._control_thread.join(timeout=2.0)
+            self._control_thread = None
+        if self.log_path is not None and self._trace["time"]:
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            extra = {}
+            mpc_controller = self.controllers.get("mpc")
+            if mpc_controller is not None and hasattr(mpc_controller, "mpc"):
+                extra["mpc_model_path"] = np.asarray(str(self.mpc_model_path))
+                extra["mpc_inertia"] = np.asarray(str(self.mpc_inertia))
+                extra["mpc_lock_angle"] = np.asarray(self.mpc_lock_angle)
+                extra["disturbance_time_constant"] = np.asarray(
+                    mpc_controller.disturbance_time_constant)
+                extra["disturbance_limit"] = np.asarray(mpc_controller.disturbance_limit)
+                extra["base_motion_time_constant"] = np.asarray(
+                    mpc_controller.base_motion_time_constant)
+                extra["disturbance_leak_time_constant"] = np.asarray(
+                    mpc_controller.disturbance_leak_time_constant)
+                for key, value in mpc_controller.mpc.weights.items():
+                    extra[f"weights_{key}"] = np.asarray(value)
+            np.savez(self.log_path, **{key: np.asarray(value) for key, value in self._trace.items()
+                                       if key != "mode"},
+                     mode=np.asarray(self._trace["mode"]), **extra)
+            print(f"MPC trace saved: {self.log_path}")
         for controller in self.controllers.values():
             controller.close()
         self.env.close()
@@ -513,6 +598,9 @@ def main() -> int:
                         default=mpc_config.INERTIA_SOURCE,
                         help="MPC 模型惯量来源：cad 使用 CAD 先验，identified 使用辨识值；"
                              "默认取 mpc/ui_mpc_config.py 的 INERTIA_SOURCE")
+    parser.add_argument("--log", type=Path, default=None,
+                        help="把每拍时间、实际控制间隔、状态、目标、力矩与扰动估计写入 npz；"
+                             "退出时保存")
     parser.add_argument("--lock-roll", action="store_true",
                         help="无界面模式下在中途锁定 roll 轴，末尾解锁，用于自检")
     parser.add_argument("--slope-angle", type=float, default=0.0,
@@ -527,19 +615,28 @@ def main() -> int:
     parser.add_argument("--robot", action="store_true",
                         help="连接实车控制器，坡度、坡向与底盘 yaw 取头部 IMU 反解值")
     arguments = parser.parse_args()
+    if arguments.log is None and arguments.robot and arguments.mode == "mpc":
+        arguments.log = Path("data") / "ui_mpc_trace.csv"
 
+    use_cpp = arguments.robot and arguments.mode == "mpc"
     environment = None
-    if arguments.robot:
+    if use_cpp:
+        model = load_mpc_model(arguments.mpc_model, arguments.mpc_inertia)
+        environment = CppMpcEnvironment(model, log_path=arguments.log)
+    elif arguments.robot:
         from robot_env import RealGimbalEnv
         environment = RealGimbalEnv()
     viewer = Viewer(direct=arguments.direct, mode=arguments.mode,
                     target_rate=arguments.target_rate, policy_path=arguments.policy,
                     environment=environment, mpc_model_path=arguments.mpc_model,
                     mpc_inertia=arguments.mpc_inertia,
+                    log_path=None if use_cpp else arguments.log,
                     terrain={"slope_angle": math.radians(arguments.slope_angle),
                              "slope_direction": math.radians(arguments.slope_direction)},
                     base={"yaw": math.radians(arguments.base_yaw),
                           "acceleration": list(arguments.base_acceleration)})
+    if not arguments.direct and not use_cpp:
+        viewer.start_control_loop()
     try:
         if arguments.direct:
             steps = arguments.steps if arguments.steps > 0 else 60
@@ -583,9 +680,10 @@ def main() -> int:
               "m 循环切换 力矩/PID/策略/MPC 模式；l 锁定/解锁 roll 轴（仅仿真，MPC 模式固定锁定）；"
               "r 复位；q/ESC 退出")
         next_frame = time.perf_counter()
+        render_dt = (0.02 if (viewer._control_thread is not None or use_cpp) else FRAME_DT)
         while True:
             viewer.step()
-            next_frame += FRAME_DT
+            next_frame += render_dt
             delay = next_frame - time.perf_counter()
             if delay > 0:
                 time.sleep(delay)

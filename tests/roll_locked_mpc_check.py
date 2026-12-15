@@ -36,10 +36,10 @@ def main() -> None:
                 "limit_upper", "limit_margin"):
         if np.asarray(weights[key]).shape != (3,):
             raise RuntimeError(f"三自由度权重 {key} 形状错误")
-    if not (weights["angle_weights"][2] == 8.0
-            and weights["velocity_weights"][2] == 0.05
-            and weights["torque_weights"][2] == 0.01
-            and weights["torque_rate_weights"][2] == 2.5):
+    if not (weights["angle_weights"][2] == mpc_config.ANGLE_WEIGHTS[2]
+            and weights["velocity_weights"][2] == mpc_config.VELOCITY_WEIGHTS[2]
+            and weights["torque_weights"][2] == mpc_config.TORQUE_WEIGHTS[2]
+            and weights["torque_rate_weights"][2] == mpc_config.TORQUE_RATE_WEIGHTS[2]):
         raise RuntimeError(f"pitch 阻尼权重不正确：{weights}")
     if not (controller.target_rate == 2.0
             and controller.lock_angle == mpc_config.LOCK_ANGLE):

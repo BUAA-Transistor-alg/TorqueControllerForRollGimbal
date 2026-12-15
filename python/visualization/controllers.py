@@ -22,7 +22,6 @@ from mpc.controller import LIMITS as MPC_LIMITS
 from mpc.controller import LIMIT_MARGIN as MPC_LIMIT_MARGIN
 from mpc.controller import RollLockedMpcController
 from mpc import ui_mpc_config as mpc_config
-from target_sequence import TargetSequence
 
 
 def target_bounds() -> list[tuple[float, float]]:
@@ -177,13 +176,16 @@ class RlController(TargetController):
 
 
 class MpcController(TargetController):
-    """roll 锁定三自由度滚动时域 MPC：按住按键移动当前目标，预测目标由滚动目标序列给出。
+    """roll 锁定三自由度滚动时域 MPC：按住按键移动当前目标，预测目标取当前目标常值。
 
     求解器在原始四自由度模型上按 lock_angle 合并 roll 轴，只优化大 yaw、小 yaw、pitch
-    三个关节；返回的四维力矩中 roll 分量固定为零。目标序列仍保持四维供界面显示，
-    压入求解器的目标取大 yaw、小 yaw、pitch 三个分量。roll 目标始终等于 lock_angle。
-    控制器的求解参数、目标限幅、pitch 固定力矩偏置与积分参数取自 mpc.ui_mpc_config；模型路径与惯量
-    来源由界面从同一配置读取后传入模型。MPC 力矩之后叠加 pitch 固定偏置与积分项，误差超过阈值时积分清零。
+    三个关节；返回的四维力矩中 roll 分量固定为零，roll 目标始终等于 lock_angle。
+    控制器使用单一权重组，不含积分项、固定力矩偏置或高低目标权重切换。模型失配与摩擦由
+    预测模型中的常数输入扰动状态补偿，扰动由一步预测速度残差观测并带泄漏时间常数，预测模型
+    使用有效力矩 u+d；底盘 yaw 角速度与角加速度经一阶低通后进入模型，启动与复位用当前位形的
+    模型静态重力矩初始化首拍力矩。求解参数、目标限幅、权重、观测器参数与预测目标都取自
+    mpc.ui_mpc_config；模型路径与惯量来源由界面从同一配置读取后传入模型。实车 C++ worker
+    实现同一套逻辑，本类用于仿真与测试。
     """
 
     def __init__(self, target_rate: float | None = None, model=None,
@@ -217,52 +219,115 @@ class MpcController(TargetController):
             torque_limit=mpc_config.TORQUE_LIMIT, weights=weights,
             max_iter=mpc_config.MAX_ITER, tolerance=mpc_config.TOLERANCE,
             refinement=mpc_config.REFINEMENT, dt=self.dt)
-        self.pitch_torque_bias = float(mpc_config.PITCH_TORQUE_BIAS)
-        self.integral_gain = np.asarray(mpc_config.INTEGRAL_GAIN, dtype=float)
-        self.integral_limit = np.asarray(mpc_config.INTEGRAL_LIMIT, dtype=float)
-        self.integral_threshold = float(mpc_config.INTEGRAL_THRESHOLD)
-        self.integral_bias = np.zeros(3)
-        self.targets = TargetSequence(self.mpc.horizon, self.target)
+        self.disturbance_time_constant = float(mpc_config.DISTURBANCE_TIME_CONSTANT)
+        self.disturbance_limit = np.asarray(mpc_config.DISTURBANCE_LIMIT, dtype=float)
+        self.disturbance_leak_time_constant = float(
+            mpc_config.DISTURBANCE_LEAK_TIME_CONSTANT)
+        self.base_motion_time_constant = float(mpc_config.BASE_MOTION_TIME_CONSTANT)
+        self.disturbance = np.zeros(3)
+        self.observer_residual = np.zeros(3)
+        self._filtered_base_yaw_rate = 0.0
+        self._filtered_base_yaw_acceleration = 0.0
+        self._base_filter_initialized = False
+        self._solver_seeded = False
+        self._context = gd.Context(1)
+        self._previous_angle = None
+        self._previous_velocity = None
+        self._previous_terrain = None
+        self._previous_base = None
+        self._previous_command = np.zeros(3)
 
     def reset(self, observation: dict) -> None:
         super().reset(observation)
         self.target[1] = self.lock_angle
-        self.targets.reset(self.target)
         self.mpc.reset()
-        self.integral_bias[:] = 0.0
+        self.disturbance[:] = 0.0
+        self.observer_residual[:] = 0.0
+        self._filtered_base_yaw_rate = 0.0
+        self._filtered_base_yaw_acceleration = 0.0
+        self._base_filter_initialized = False
+        self._solver_seeded = False
+        self._previous_angle = None
+        self._previous_velocity = None
+        self._previous_terrain = None
+        self._previous_base = None
+        self._previous_command = np.zeros(3)
 
     def move_target(self, inputs: list[tuple[int, float]], dt: float) -> None:
         super().move_target([pair for pair in inputs if pair[0] != 1], dt)
         self.target[1] = self.lock_angle
 
+    def _filter_base_motion(self, base) -> None:
+        """对模型输入的底盘 yaw 角速度与角加速度做一阶低通，抑制差分噪声。"""
+        if not self._base_filter_initialized:
+            self._filtered_base_yaw_rate = float(base.yaw_rate)
+            self._filtered_base_yaw_acceleration = float(base.yaw_acceleration)
+            self._base_filter_initialized = True
+        else:
+            alpha = 1.0 - np.exp(-self.dt / self.base_motion_time_constant)
+            self._filtered_base_yaw_rate += alpha * (base.yaw_rate - self._filtered_base_yaw_rate)
+            self._filtered_base_yaw_acceleration += alpha * (
+                base.yaw_acceleration - self._filtered_base_yaw_acceleration)
+        base.yaw_rate = self._filtered_base_yaw_rate
+        base.yaw_acceleration = self._filtered_base_yaw_acceleration
+
+    def _update_observer(self, angle3: np.ndarray, velocity3: np.ndarray,
+                         terrain, base) -> None:
+        """用上一拍状态、上一拍施加力矩与当前测量速度更新常数输入扰动。"""
+        if self._previous_angle is None:
+            return
+        applied = self._previous_command
+        effective = applied + self.disturbance
+        previous_state = gd.make_roll_locked_state(self._previous_angle,
+                                                   self._previous_velocity)
+        predicted = self._context.roll_locked_forward_step(
+            self.model, self.lock_angle, self._previous_terrain, self._previous_base,
+            previous_state, effective, self.dt, mpc_config.REFINEMENT)
+        predicted_velocity = np.asarray(predicted.velocity, dtype=float)
+        residual = velocity3 - predicted_velocity
+        acceleration = residual / self.dt
+        current_static = gd.make_roll_locked_state(angle3, np.zeros(3))
+        with_acceleration = np.asarray(self._context.roll_locked_inverse_dynamics(
+            self.model, self.lock_angle, terrain, base, current_static, acceleration),
+            dtype=float)
+        without_acceleration = np.asarray(self._context.roll_locked_inverse_dynamics(
+            self.model, self.lock_angle, terrain, base, current_static, np.zeros(3)),
+            dtype=float)
+        gamma = 1.0 - np.exp(-self.dt / self.disturbance_time_constant)
+        leak = np.exp(-self.dt / self.disturbance_leak_time_constant)
+        candidate = leak * self.disturbance + gamma * (
+            with_acceleration - without_acceleration)
+        self.disturbance = np.clip(candidate, -self.disturbance_limit, self.disturbance_limit)
+        self.observer_residual = residual
+
     def command(self, observation: dict, inputs: list[tuple[int, float]],
                 dt: float) -> list[float]:
         self.move_target(inputs, self.dt)
-        self.targets.push(self.target)
         angle = np.asarray(observation["angle"], dtype=float)
         velocity = np.asarray(observation["velocity"], dtype=float)
         terrain, base = scenario_from(observation)
-        target = self.targets.predictions[:, [0, 2, 3]]
-        torque = self.mpc.command(angle[[0, 2, 3]], velocity[[0, 2, 3]], target,
-                                  terrain, base)
-        torque = np.asarray(torque, dtype=float).copy()
-        torque[2] += self.pitch_torque_bias
+        self._filter_base_motion(base)
+        angle3 = angle[[0, 2, 3]]
+        velocity3 = velocity[[0, 2, 3]]
+        if not self._solver_seeded:
+            # 以当前位形的模型静态重力矩初始化冷启动的上一拍力矩，避免启动后力矩从零爬升
+            static_state = gd.make_roll_locked_state(angle3, np.zeros(3))
+            static_torque = self._context.roll_locked_inverse_dynamics(
+                self.model, self.lock_angle, terrain, base, static_state, np.zeros(3))
+            self.mpc.set_previous_torque(static_torque)
+            self._solver_seeded = True
+        self._update_observer(angle3, velocity3, terrain, base)
         target3 = np.asarray([self.target[0], self.target[2], self.target[3]], dtype=float)
-        error = target3 - angle[[0, 2, 3]]
+        predictions = np.tile(target3, (self.mpc.horizon, 1))
+        torque = self.mpc.command(angle3, velocity3, predictions, terrain, base,
+                                  torque_offset=self.disturbance)
         torque_limit = np.asarray(mpc_config.TORQUE_LIMIT, dtype=float)
-        for index in range(3):
-            if abs(error[index]) > self.integral_threshold:
-                self.integral_bias[index] = 0.0
-                continue
-            candidate_bias = np.clip(
-                self.integral_bias[index]
-                + self.integral_gain[index] * error[index] * self.dt,
-                -self.integral_limit[index], self.integral_limit[index])
-            candidate_torque = torque[index] + candidate_bias
-            if abs(candidate_torque) <= torque_limit[index] + 1e-12:
-                self.integral_bias[index] = candidate_bias
-        torque = torque + self.integral_bias
-        torque = np.clip(torque, -torque_limit, torque_limit)
+        torque = np.clip(np.asarray(torque, dtype=float), -torque_limit, torque_limit)
+        self._previous_angle = angle3.copy()
+        self._previous_velocity = velocity3.copy()
+        self._previous_terrain = terrain
+        self._previous_base = base
+        self._previous_command = torque.copy()
         return [float(torque[0]), 0.0, float(torque[1]), float(torque[2])]
 
     @property
@@ -271,3 +336,6 @@ class MpcController(TargetController):
 
     def close(self) -> None:
         self.mpc.close()
+        if getattr(self, "_context", None) is not None:
+            self._context.close()
+            self._context = None

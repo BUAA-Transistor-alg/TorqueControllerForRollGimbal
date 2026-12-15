@@ -244,15 +244,18 @@ model = gd.make_model(raw[0:4], raw[4:16].reshape(4, 3), raw[16:40].reshape(4, 6
 
 - [params.py](python/params.py) 保留 CAD 先验，作为参考模型与几何来源；辨识模型单独加载。
 - 三自由度接口：`roll_locked_forward_step`、`roll_locked_inverse_dynamics`、`roll_locked_control_gradient`；状态与力矩按大 yaw、小 yaw、pitch 排列；锁定角每个控制周期传入 $\theta_r$；roll 力矩恒为 0。
-- 三自由度 MPC：`tcrg_roll_locked_mpc_create` 按给定锁定角合并原始四自由度模型，支持与四自由度 MPC 相同的代价权重、软限位、力矩上限、热启动和复位；界面 `--mode mpc` 使用它，锁定角取 [ui_mpc_config.py](python/mpc/ui_mpc_config.py) 的 `LOCK_ANGLE`。`tcrg_mpc_*` 仍按四自由度模型预测，仅用于四自由度控制或对照实验。
-- 界面默认 MPC 的全部参数集中在 [python/mpc/ui_mpc_config.py](python/mpc/ui_mpc_config.py)：模型路径、惯量来源、锁定角、目标速度、控制步长、预测步数、迭代上限、收敛阈值、力矩上限、代价权重、目标限幅与软限位边距。控制器、目标生成与模型加载都只从该文件读取这些值。
+- 三自由度 MPC：`tcrg_roll_locked_mpc_create` 按给定锁定角合并原始四自由度模型，支持代价权重、软限位、力矩上限、热启动、复位、常数输入扰动（`tcrg_roll_locked_mpc_solve_offset`，决策变量为施加力矩，预测使用 u+d）与冷启动初始力矩（`tcrg_roll_locked_mpc_set_previous_torque`）；`tcrg_roll_locked_mpc_solution` 读取解序列用于预测记录。界面 `--mode mpc` 的 C++ worker 使用首帧实测 roll 角作为锁定角并开启 IPC roll 固定；`LOCK_ANGLE` 供 Python 仿真控制器使用。`tcrg_mpc_*` 仍按四自由度模型预测，仅用于四自由度控制或对照实验。
+- 界面默认 MPC 的全部参数集中在 [python/mpc/ui_mpc_config.py](python/mpc/ui_mpc_config.py)：模型路径、惯量来源、锁定角、目标速度、控制步长、预测步数、迭代上限、收敛阈值、力矩上限、代价权重、目标限幅、软限位边距、扰动观测器（时间常数、泄漏时间常数、各轴限幅）、底盘 yaw 角速度与角加速度滤波时间常数与角速度保护阈值。控制器、目标生成与模型加载都只从该文件读取这些值。
 - 界面 MPC 默认使用辨识的质量、质心、安装偏置与阻尼，惯量取 CAD 先验；实车大角度释放试验表明辨识得到的 roll、小 yaw、pitch 惯量远大于 CAD，直接用于闭环预测会使 pitch 进入极限环。`--mpc-inertia identified` 可切回纯辨识惯量用于对照。
-- 三自由度 pitch 使用独立的角度、速度、力矩与力矩变化率权重；实车把手动拉到最高机械限位后释放时，这组权重可以避免 pitch 持续振荡，同时保留抬头所需的角度跟踪能力。
-- 三自由度 MPC 输出先给 pitch 叠加固定力矩偏置 `PITCH_TORQUE_BIAS`，再叠加按关节的积分项：误差绝对值不超过 `INTEGRAL_THRESHOLD` 时按 `INTEGRAL_GAIN` 累积，积分力矩限制在 `INTEGRAL_LIMIT`，误差超过阈值时清零；输出总力矩按 `TORQUE_LIMIT` 限幅。偏置与积分项用于消除模型失配造成的稳态误差，偏置同时缩短启动时的积分建立时间。
+- 三自由度 MPC 使用单一权重组：`ANGLE_WEIGHTS=(4,3,10)`、`VELOCITY_WEIGHTS=(0.08,0.08,0.15)`、`TORQUE_WEIGHTS=(0.02,0.02,0.01)`、`TORQUE_RATE_WEIGHTS=(1.2,1.2,1.5)`，覆盖全部目标区间；静态刚度约大 yaw 4.39、小 yaw 2.10、pitch 4.06 N·m/rad。目标在预测区间内保持当前目标常值，目标移动仍按 `TARGET_RATE` 在每个控制周期推进。
+- 去除固定 pitch 力矩偏置、积分项与高低目标权重切换。稳态误差由模型内的常数输入扰动状态 d 补偿：观测器用上一拍实际写入的施加力矩与上一状态做一步前向，比较当前速度得到残差，经逆动力学映射为力矩残差后按 `DISTURBANCE_TIME_CONSTANT=0.12 s` 一阶滤波并限幅；求解器在预测与代价中使用有效力矩 u+d，输出仍为施加力矩 u 并受 `TORQUE_LIMIT` 限幅。上一拍写入指令避开 MCU 回读的额外帧延迟。
+- 观测器带泄漏时间常数 `DISTURBANCE_LEAK_TIME_CONSTANT=3.0 s`：静摩擦下常值扰动在静止时不可观，泄漏把扰动估计缓慢拉向 0，避免其累积到静摩擦边界后产生缓慢粘滑极限环。实测 12 s 保持段 pitch 稳态误差约 0.4 mrad、大 yaw 约 1.9 mrad、小 yaw 约 0.5 mrad。
+- 底盘 yaw 角速度与角加速度先经 `BASE_MOTION_TIME_CONSTANT=0.2 s` 一阶低通再进入模型；原始角加速度由差分得到，噪声可达数十 rad/s²，直接进入模型会使 warm-start L-BFGS 落入高 loss 解。预测与观测统一使用滤波后的值。
+- 启动与复位后用当前位形的模型静态重力矩调用 `tcrg_roll_locked_mpc_set_previous_torque`，作为首拍力矩变化率参考，避免力矩从零缓慢爬升造成姿态跌落。
 - 界面目标限幅为 [ui_mpc_config.py](python/mpc/ui_mpc_config.py) 中的 `TARGET_BOUNDS`，软限位下界取目标下界减 `LIMIT_MARGIN`、上界取目标上界加 `LIMIT_MARGIN`。
-- 状态输入取 `observation.angle`、`velocity`、`slope_angle`、`slope_direction`、`base_yaw`、`base_yaw_rate`、`base_yaw_acceleration`。`base_acceleration` 目前由 [robot_ipc.h:27](include/robot_ipc/robot_ipc.h#L27) 置零，底盘线加速度可用之前不进入模型。
-- 控制周期 10 ms。实车环境按绝对时刻定时，计算超出一个周期时缩短预测步数或降低迭代次数，保持节拍。
-- 本车的 roll 锁定是交付状态，控制器不输出 roll 通道，也不解锁；即使控制器给出非零 roll，`set_roll_lock` 开启的 IPC 屏蔽也会在写入前置零。
+- 状态输入取 `observation.angle`、`velocity`、`slope_angle`、`slope_direction`、`base_yaw`、`base_yaw_rate`、`base_yaw_acceleration`；底盘 yaw 角速度与角加速度使用滤波后的值。`base_acceleration` 目前由 [robot_ipc.h:27](include/robot_ipc/robot_ipc.h#L27) 置零，底盘线加速度可用之前不进入模型。
+- 控制周期 10 ms，`REFINEMENT=1`，`HORIZON=20`，`MAX_ITER=12`。实车 worker 按绝对时刻定时，无 GUI 与 GUI 服务测试的控制周期均值均为 10.0 ms，90% 分位 10.0 ms，求解约 4.6 ms。
+- 本车的 roll 锁定是交付状态，控制器不输出 roll 力矩；worker 在创建时用首帧实测 roll 角调用 `tcrg_robot_ipc_set_roll_lock` 开启 IPC roll 固定，`set_roll_lock` 开启的 IPC 屏蔽在写入前把 roll 分量置零。实测 roll 约 0.024 rad。
 
 ## 12 实车验收
 

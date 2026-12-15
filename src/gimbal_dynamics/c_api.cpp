@@ -930,11 +930,13 @@ void tcrg_roll_locked_mpc_reset(TcrgRollLockedMpc* solver) {
     }
 }
 
-int tcrg_roll_locked_mpc_solve(TcrgRollLockedMpc* solver, const TcrgTerrain* terrain,
-                               const TcrgBaseState* base,
-                               const TcrgRollLockedState* initial,
-                               const double* target_angle, const double* target_velocity,
-                               double torque[3], TcrgMpcInfo* info) {
+int tcrg_roll_locked_mpc_solve_offset(TcrgRollLockedMpc* solver, const TcrgTerrain* terrain,
+                                      const TcrgBaseState* base,
+                                      const TcrgRollLockedState* initial,
+                                      const double* target_angle,
+                                      const double* target_velocity,
+                                      const double* torque_offset, double torque[3],
+                                      TcrgMpcInfo* info) {
     if (solver == nullptr || terrain == nullptr || base == nullptr || initial == nullptr ||
         target_angle == nullptr || torque == nullptr) {
         set_error("参数为空指针");
@@ -960,10 +962,17 @@ int tcrg_roll_locked_mpc_solve(TcrgRollLockedMpc* solver, const TcrgTerrain* ter
             }
             velocity_targets = velocities.data();
         }
+        roll_locked::Vector3 offset = roll_locked::Vector3::zero();
+        const roll_locked::Vector3* offset_pointer = nullptr;
+        if (torque_offset != nullptr) {
+            offset = roll_locked::Vector3::from(torque_offset[0], torque_offset[1],
+                                                torque_offset[2]);
+            offset_pointer = &offset;
+        }
         mpc::InfoT<double> result;
         const roll_locked::Vector3 command = solver->solver.solve(
             convert_roll_locked_state(*initial), convert_terrain(*terrain), convert_base(*base),
-            targets.data(), velocity_targets, &result);
+            targets.data(), velocity_targets, offset_pointer, &result);
         for (int i = 0; i < 3; ++i) {
             torque[i] = command[i];
         }
@@ -979,6 +988,46 @@ int tcrg_roll_locked_mpc_solve(TcrgRollLockedMpc* solver, const TcrgTerrain* ter
         set_error(error.what());
         return 2;
     }
+}
+
+int tcrg_roll_locked_mpc_solve(TcrgRollLockedMpc* solver, const TcrgTerrain* terrain,
+                               const TcrgBaseState* base,
+                               const TcrgRollLockedState* initial,
+                               const double* target_angle, const double* target_velocity,
+                               double torque[3], TcrgMpcInfo* info) {
+    return tcrg_roll_locked_mpc_solve_offset(solver, terrain, base, initial, target_angle,
+                                            target_velocity, nullptr, torque, info);
+}
+
+int tcrg_roll_locked_mpc_solution(const TcrgRollLockedMpc* solver, double* torque) {
+    if (solver == nullptr || torque == nullptr) {
+        set_error("参数为空指针");
+        return 1;
+    }
+    const std::vector<tcrg::gimbal_dynamics::roll_locked::Vector3>& solution =
+        solver->solver.solution();
+    for (std::size_t k = 0; k < solution.size(); ++k) {
+        for (int i = 0; i < 3; ++i) {
+            torque[k * 3 + static_cast<std::size_t>(i)] = solution[k][i];
+        }
+    }
+    return 0;
+}
+
+int tcrg_roll_locked_mpc_set_previous_torque(TcrgRollLockedMpc* solver, const double torque[3]) {
+    if (solver == nullptr || torque == nullptr) {
+        set_error("参数为空指针");
+        return 1;
+    }
+    for (int i = 0; i < 3; ++i) {
+        if (!std::isfinite(torque[i])) {
+            set_error("初始力矩包含非有限值");
+            return 1;
+        }
+    }
+    solver->solver.set_previous_torque(
+        tcrg::gimbal_dynamics::roll_locked::Vector3::from(torque[0], torque[1], torque[2]));
+    return 0;
 }
 
 int tcrg_inertial_basis(const TcrgContext* context, const TcrgModel* model,

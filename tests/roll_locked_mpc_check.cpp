@@ -148,6 +148,81 @@ bool check_solver() {
         printf("三自由度复位后的力矩不合理\n");
         return false;
     }
+
+    // 常数输入扰动：决策变量仍是施加力矩并受 ±limit 约束，预测使用有效力矩 u + offset，
+    // 冷启动时变化率参考为上一拍施加力矩 0 加当前 offset。
+    const Vector3 offset = Vector3::from(0.30, -0.20, 0.25);
+    solver.reset();
+    mpc::InfoT<double> offset_info;
+    const Vector3 offset_command = solver.solve(initial, terrain, bases[0], targets.data(),
+                                                nullptr, &offset, &offset_info);
+    if (!finite_and_bounded(offset_command, config.torque_limit)) {
+        printf("带扰动求解的施加力矩不是有限值或越界\n");
+        return false;
+    }
+    if (offset_command[0] != solver.solution()[0][0] ||
+        offset_command[1] != solver.solution()[0][1] ||
+        offset_command[2] != solver.solution()[0][2]) {
+        printf("带扰动求解的返回力矩与解序列不一致\n");
+        return false;
+    }
+    std::vector<roll_locked::Vector3> effective(horizon);
+    for (std::size_t k = 0; k < horizon; ++k) {
+        effective[k] = solver.solution()[k] + offset;
+    }
+    const double offset_checked = independent_loss(model, locked_angle, terrain, initial, bases,
+                                                   effective, targets, config.loss, offset);
+    if (std::fabs(offset_checked - offset_info.loss) /
+            std::max(1.0, std::fabs(offset_checked)) >= 1e-12) {
+        printf("带扰动求解的损失与独立求值不一致: %.6e vs %.6e\n", offset_checked,
+               offset_info.loss);
+        return false;
+    }
+    // 带扰动热启动：上一拍变化率参考为上一拍施加力矩加当前 offset
+    mpc::InfoT<double> offset_warm_info;
+    const Vector3 offset_warm_command = solver.solve(initial, terrain, bases[0], targets.data(),
+                                                     nullptr, &offset, &offset_warm_info);
+    if (!finite_and_bounded(offset_warm_command, config.torque_limit)) {
+        printf("带扰动热启动的施加力矩不合理\n");
+        return false;
+    }
+    for (std::size_t k = 0; k < horizon; ++k) {
+        effective[k] = solver.solution()[k] + offset;
+    }
+    const Vector3 offset_previous = offset_command + offset;
+    const double offset_warm_checked = independent_loss(
+        model, locked_angle, terrain, initial, bases, effective, targets, config.loss,
+        offset_previous);
+    if (std::fabs(offset_warm_checked - offset_warm_info.loss) /
+            std::max(1.0, std::fabs(offset_warm_checked)) >= 1e-12) {
+        printf("带扰动热启动的损失与独立求值不一致: %.6e vs %.6e\n", offset_warm_checked,
+               offset_warm_info.loss);
+        return false;
+    }
+
+    // 冷启动初始力矩：清空热启动历史，首拍变化率参考为设置的初始力矩
+    const Vector3 seed = Vector3::from(0.40, 0.15, 0.35);
+    solver.reset();
+    solver.set_previous_torque(seed);
+    mpc::InfoT<double> seed_info;
+    const Vector3 seed_command = solver.solve(initial, terrain, bases[0], targets.data(),
+                                              nullptr, nullptr, &seed_info);
+    if (!finite_and_bounded(seed_command, config.torque_limit)) {
+        printf("设置初始力矩后求解的力矩不是有限值或越界\n");
+        return false;
+    }
+    if (solver.solution().size() != horizon) {
+        printf("设置初始力矩后解序列长度不合理\n");
+        return false;
+    }
+    const double seed_checked = independent_loss(model, locked_angle, terrain, initial, bases,
+                                                 solver.solution(), targets, config.loss, seed);
+    if (std::fabs(seed_checked - seed_info.loss) /
+            std::max(1.0, std::fabs(seed_checked)) >= 1e-12) {
+        printf("设置初始力矩后的损失与独立求值不一致: %.6e vs %.6e\n", seed_checked,
+               seed_info.loss);
+        return false;
+    }
     return true;
 }
 

@@ -205,8 +205,9 @@ class RollLockedMpcController:
         self._last_command = np.zeros(3)
 
     def command(self, angle, velocity, target_angle,
-                terrain: gd.TcrgTerrain, base: gd.TcrgBaseState) -> np.ndarray:
-        """输入三个关节状态与预测目标，返回本拍三个关节力矩。"""
+                terrain: gd.TcrgTerrain, base: gd.TcrgBaseState,
+                torque_offset=None) -> np.ndarray:
+        """输入三个关节状态、预测目标与可选常数输入扰动，返回本拍三个关节力矩。"""
         angle = np.asarray(angle, dtype=float)
         velocity = np.asarray(velocity, dtype=float)
         target = np.asarray(target_angle, dtype=float)
@@ -216,16 +217,27 @@ class RollLockedMpcController:
             raise ValueError(f"target_angle 形状必须为 ({self.horizon}, 3)")
         initial = gd.make_roll_locked_state(angle, velocity)
         started = time.perf_counter()
-        command, info = self.solver.solve(initial, terrain, base, target)
+        command, info = self.solver.solve(initial, terrain, base, target,
+                                          torque_offset=torque_offset)
         info["solve_time"] = time.perf_counter() - started
         self.last_info = info
         self._last_command = np.asarray(command, dtype=float)
         return self._last_command
 
     def solve(self, angle, velocity, target_angle,
-              terrain: gd.TcrgTerrain, base: gd.TcrgBaseState) -> np.ndarray:
+              terrain: gd.TcrgTerrain, base: gd.TcrgBaseState,
+              torque_offset=None) -> np.ndarray:
         """与 command 等价。"""
-        return self.command(angle, velocity, target_angle, terrain, base)
+        return self.command(angle, velocity, target_angle, terrain, base,
+                            torque_offset=torque_offset)
+
+    def solution(self) -> np.ndarray:
+        """返回上一次求解的施加力矩序列，形状 (horizon, 3)。"""
+        return self.solver.solution()
+
+    def set_previous_torque(self, torque) -> None:
+        """设置冷启动的上一拍施加力矩并清空热启动历史。"""
+        self.solver.set_previous_torque(torque)
 
     def close(self) -> None:
         self.solver.close()
