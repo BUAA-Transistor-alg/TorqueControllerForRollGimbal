@@ -10,7 +10,7 @@ sys.path.insert(0, str(ROOT / "python"))
 sys.path.insert(0, str(ROOT / "python" / "visualization"))
 
 from controllers import MpcController
-from mpc.controller import roll_locked_parameters
+from mpc import ui_mpc_config as mpc_config
 
 DT = 0.01
 
@@ -29,19 +29,21 @@ def observation() -> dict:
 
 
 def main() -> None:
-    parameters = roll_locked_parameters("robust")
+    controller = MpcController(target_rate=2.0, lock_angle=0.0)
+    weights = controller.mpc.weights
     for key in ("angle_weights", "velocity_weights", "torque_weights",
                 "torque_rate_weights", "limit_weights", "limit_lower",
                 "limit_upper", "limit_margin"):
-        if np.asarray(parameters["weights"][key]).shape != (3,):
+        if np.asarray(weights[key]).shape != (3,):
             raise RuntimeError(f"三自由度权重 {key} 形状错误")
-    weights = parameters["weights"]
     if not (weights["angle_weights"][2] == 1.0
             and weights["velocity_weights"][2] == 0.05
             and weights["torque_weights"][2] == 0.1
             and weights["torque_rate_weights"][2] == 2.5):
         raise RuntimeError(f"pitch 阻尼权重不正确：{weights}")
-    controller = MpcController(target_rate=2.0, lock_angle=0.0)
+    if not (controller.target_rate == 2.0
+            and controller.lock_angle == mpc_config.LOCK_ANGLE):
+        raise RuntimeError("控制器目标速度或锁定角没有按构造参数生效")
     try:
         controller.reset(observation())
         if controller.target[1] != 0.0:

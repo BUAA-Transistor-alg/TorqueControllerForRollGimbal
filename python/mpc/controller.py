@@ -13,8 +13,8 @@ C++ 端完成代价组装、反向伴随梯度、投影 L-BFGS 与箱约束，�
 由求解器内部维护。hinge_i 为关节软限位二次铰链（关节 1 为无限位大 yaw，不设铰链；
 其余关节按 gimbal_env 的硬限位向内收 0.07 rad）。
 
-控制器参数以命名集合给出：robust 为参数失真鲁棒性实验调出的参数，界面 MPC 使用这一组；
-current 为另一套默认参数，供其他调用方选择；两套数值各自保留，默认构造仍使用本文件顶部的默认值。
+控制器参数以命名集合给出：robust 为参数失真鲁棒性实验调出的参数，current 为另一套默认参数，
+供四自由度控制器与评估脚本选择。界面默认的三自由度 MPC 参数集中在 mpc/ui_mpc_config.py。
 """
 
 from __future__ import annotations
@@ -169,52 +169,12 @@ def make_controller(model: gd.TcrgModel, parameter_set: str = "current",
     return MpcController(model, torque_limit=torque_limit,
                          thread_count=thread_count, **parameters)
 
-# roll 锁定三自由度控制器使用的关节编号与力矩上限，顺序为大 yaw、小 yaw、pitch。
-ROLL_LOCKED_JOINTS = (0, 2, 3)
-ROLL_LOCKED_TORQUE_LIMIT = np.asarray(TORQUE_LIMIT, dtype=float)[list(ROLL_LOCKED_JOINTS)]
-ROLL_LOCKED_PITCH_INDEX = 2
-# 实车手动拉到 pitch 最高机械限位再释放时，原 robust 权重会让 pitch 在力矩限幅附近
-# 形成持续极限环；三自由度 pitch 在 robust 基础上提高速度、力矩和力矩变化率权重，
-# 角度权重保持 1。
-ROLL_LOCKED_PITCH_ANGLE_WEIGHT = 1.0
-ROLL_LOCKED_PITCH_VELOCITY_WEIGHT = 0.05
-ROLL_LOCKED_PITCH_TORQUE_WEIGHT = 0.1
-ROLL_LOCKED_PITCH_TORQUE_RATE_WEIGHT = 2.5
-
-
-def roll_locked_parameters(name: str = "robust") -> dict:
-    """按名称返回三自由度控制器的预测步数、迭代上限、收敛阈值与代价权重。"""
-    parameters = controller_parameters(name)
-    weights = parameters["weights"]
-    locked = {
-        key: (np.asarray(value, dtype=float)[list(ROLL_LOCKED_JOINTS)].copy()
-              if isinstance(value, np.ndarray) else value)
-        for key, value in weights.items()}
-    locked["angle_weights"][ROLL_LOCKED_PITCH_INDEX] = ROLL_LOCKED_PITCH_ANGLE_WEIGHT
-    locked["velocity_weights"][ROLL_LOCKED_PITCH_INDEX] = ROLL_LOCKED_PITCH_VELOCITY_WEIGHT
-    locked["torque_weights"][ROLL_LOCKED_PITCH_INDEX] = ROLL_LOCKED_PITCH_TORQUE_WEIGHT
-    locked["torque_rate_weights"][ROLL_LOCKED_PITCH_INDEX] = ROLL_LOCKED_PITCH_TORQUE_RATE_WEIGHT
-    return {
-        "horizon": parameters["horizon"],
-        "max_iter": parameters["max_iter"],
-        "tolerance": parameters["tolerance"],
-        "weights": locked,
-    }
-
-
 class RollLockedMpcController:
     """roll 锁定三自由度 MPC：每个控制拍调用 C++ 求解器，返回三个关节力矩。"""
 
-    def __init__(self, model: gd.TcrgModel, locked_angle: float = 0.0,
-                 horizon: int = HORIZON,
-                 torque_limit: Sequence[float] | None = None,
-                 weights: dict | None = None,
-                 max_iter: int = MAX_ITER, tolerance: float = TOLERANCE,
-                 refinement: int = REFINEMENT, dt: float = DT):
-        if torque_limit is None:
-            torque_limit = ROLL_LOCKED_TORQUE_LIMIT
-        if weights is None:
-            weights = roll_locked_parameters("robust")["weights"]
+    def __init__(self, model: gd.TcrgModel, locked_angle: float, horizon: int,
+                 torque_limit: Sequence[float], weights: dict,
+                 max_iter: int, tolerance: float, refinement: int, dt: float):
         self.model = model
         self.locked_angle = float(locked_angle)
         self.horizon = int(horizon)
@@ -223,6 +183,10 @@ class RollLockedMpcController:
         self.tolerance = float(tolerance)
         self.refinement = int(refinement)
         self.dt = float(dt)
+        self.weights = {
+            key: (np.asarray(value, dtype=float).copy()
+                  if isinstance(value, np.ndarray) else value)
+            for key, value in weights.items()}
         self.solver = gd.RollLockedMpcSolver(
             model, locked_angle=self.locked_angle, horizon=self.horizon,
             step=self.dt, refinement=self.refinement, torque_limit=self.torque_limit,
@@ -265,13 +229,3 @@ class RollLockedMpcController:
 
     def close(self) -> None:
         self.solver.close()
-
-
-def make_roll_locked_controller(model: gd.TcrgModel, parameter_set: str = "robust",
-                                locked_angle: float = 0.0) -> RollLockedMpcController:
-    """按参数集合构造 roll 锁定三自由度控制器。"""
-    parameters = roll_locked_parameters(parameter_set)
-    return RollLockedMpcController(
-        model, locked_angle=locked_angle, horizon=parameters["horizon"],
-        torque_limit=ROLL_LOCKED_TORQUE_LIMIT, weights=parameters["weights"],
-        max_iter=parameters["max_iter"], tolerance=parameters["tolerance"])

@@ -18,7 +18,8 @@ GimbalEnv；换成真实世界控制时实现同一个接口并在创建 Viewer 
 锁定 roll 轴后动力学切换到三自由度合并模型，roll 目标固定为锁定角且 roll 按键失效；
 解锁后 roll 目标保持锁定角，按键恢复控制。实机后端没有这个功能。
 
-PID 模式与 MPC 模式的目标位置限幅相同：大 yaw 取 ±π，其余三轴限制在硬限位内侧 0.07 rad。
+PID 模式的目标位置限幅：大 yaw 取 ±π，其余三轴限制在硬限位内侧 0.07 rad；MPC 模式的目标限幅由
+mpc/ui_mpc_config.py 的 TARGET_BOUNDS 给出，roll 目标固定为锁定角。
 
 策略模式使用训练好的循环残差 SAC 控制器（默认 data/rl_final.pt）：目标位置与 PID 模式同样由
 按键以固定速度移动，策略模式下大 yaw 的目标位置不限幅，其余三轴的目标位置限制在硬限位内侧
@@ -26,13 +27,16 @@ PID 模式与 MPC 模式的目标位置限幅相同：大 yaw 取 ±π，其余�
 作为当前参考目标，其余 20 个元素作为未来 0.2 s 的预瞄目标，已压入的目标点数值不再变化；按训练时
 的 142 维观测布局输出归一化动作，再乘以标称电机力矩系数得到力矩。
 
-MPC 模式使用实车辨识模型（默认 data/roll_locked_model_real.npz，可通过 --mpc-model 指定），并在 3 自由度
-roll 锁定模型上求解固定时域最优控制问题：roll 锁定角固定为 0，只优化大 yaw、小 yaw、pitch，返回的
-roll 力矩为零；仿真后端在 MPC 模式下会自动把 roll 锁定到 0，实车后端不修改机器人服务端的 roll 锁定状态，
-只把 roll 作为锁定角 0 的模型轴并输出零 roll 力矩。MPC 模型的质量、质心、安装偏置与阻尼取辨识值，
-惯量默认取 CAD 先验（`--mpc-inertia cad`），`--mpc-inertia identified` 可切回纯辨识惯量。代价包含角度跟踪、零目标的速度正则化、
+MPC 模式使用实车辨识模型（默认模型路径取 mpc/ui_mpc_config.py 的 MODEL_PATH，可通过 --mpc-model 指定），
+并在 3 自由度 roll 锁定模型上求解固定时域最优控制问题：roll 锁定角取配置的 LOCK_ANGLE（默认 0），
+只优化大 yaw、小 yaw、pitch，返回的 roll 力矩为零；仿真后端在 MPC 模式下会自动把 roll 锁定到该角度，
+实车后端不修改机器人服务端的 roll 锁定状态，只把 roll 作为锁定角的模型轴并输出零 roll 力矩。MPC 模型的质量、
+质心、安装偏置与阻尼取辨识值，惯量来源默认取配置的 INERTIA_SOURCE（cad 时用 CAD 先验），`--mpc-inertia identified`
+可切回纯辨识惯量。代价包含角度跟踪、零目标的速度正则化、
 力矩幅值、力矩变化率与关节软限位，求解器在 C++ 端用反向伴随梯度完成优化；目标位置同样由按键以固定速度
-移动，未来目标由滚动目标序列给出，每拍只新增尾端的当前目标。
+移动，未来目标由滚动目标序列给出，每拍只新增尾端的当前目标。界面默认 MPC 的全部控制参数（模型路径、
+惯量来源、锁定角、目标速度、步长、时域、迭代上限、收敛阈值、力矩上限、代价权重、软限位与目标限幅）
+集中在 mpc/ui_mpc_config.py。
 
 界面按观测中的坡度、坡向与底盘 yaw 计算底盘姿态 R0 = R_G R_z(ψ)，地面、基座与四个刚体都画在
 该姿态下。仿真后端可在启动时设置坡度、坡向、底盘 yaw 与参考点加速度；实机后端每个控制拍用头部
@@ -75,11 +79,9 @@ import gimbal_dynamics as gd
 import params
 from backend import make_simulation_env
 from controllers import MpcController, PidController, RlController, TorqueController
+from mpc import ui_mpc_config as mpc_config
 
 DEFAULT_POLICY = Path(__file__).resolve().parents[2] / "data" / "rl_final.pt"
-DEFAULT_MPC_MODEL = Path(__file__).resolve().parents[2] / "data" / "roll_locked_model_real.npz"
-MPC_LOCK_ANGLE = 0.0
-MPC_INERTIA = "cad"
 STEP = 0.01  # 仿真步长（100 Hz），与仿真后端一致
 FRAME_DT = STEP
 
@@ -185,14 +187,16 @@ def create_visual_body(shape_id, position, color, mass: float = 0.0) -> int:
     )
 
 
-def load_mpc_model(path: Path, inertia: str = "cad") -> gd.TcrgModel:
+def load_mpc_model(path: Path, inertia: str | None = None) -> gd.TcrgModel:
     """读取辨识出的 56 维原始参数，构造 MPC 控制器使用的模型。
 
-    inertia="cad" 时质量、质心、安装偏置与阻尼取辨识值，惯量取 CAD 先验；
-    inertia="identified" 时全部取辨识值。辨识得到的 roll、小 yaw、pitch 惯量比 CAD
-    大一个数量级以上，直接用它们做闭环预测会让 pitch 在松手后进入极限环；惯量改用
-    CAD 先验后实车目标阶跃回中心可以稳定收敛。
+    inertia 为 None 时取 mpc.ui_mpc_config.INERTIA_SOURCE。inertia="cad" 时质量、质心、
+    安装偏置与阻尼取辨识值，惯量取 CAD 先验；inertia="identified" 时全部取辨识值。
+    辨识得到的 roll、小 yaw、pitch 惯量比 CAD 大一个数量级以上，直接用它们做闭环预测
+    会让 pitch 在松手后进入极限环；惯量改用 CAD 先验后实车目标阶跃回中心可以稳定收敛。
     """
+    if inertia is None:
+        inertia = mpc_config.INERTIA_SOURCE
     if inertia not in ("cad", "identified"):
         raise ValueError(f"未知的 MPC 惯量来源：{inertia}")
     if not path.exists():
@@ -219,7 +223,7 @@ class Viewer:
                  policy_path: str | None = None, environment=None,
                  terrain: dict | None = None, base: dict | None = None,
                  mpc_model_path: str | Path | None = None,
-                 mpc_inertia: str = MPC_INERTIA):
+                 mpc_inertia: str | None = None):
         if mode not in ("torque", "pid", "rl", "mpc"):
             raise ValueError("未知模式 %s" % mode)
         self.direct = direct
@@ -270,9 +274,10 @@ class Viewer:
         self.target_rate = params.TARGET_RATE if target_rate is None else target_rate
         self.policy_path = Path(policy_path) if policy_path else DEFAULT_POLICY
         self.mpc_model_path = (Path(mpc_model_path)
-                               if mpc_model_path is not None else DEFAULT_MPC_MODEL)
-        self.mpc_lock_angle = MPC_LOCK_ANGLE
-        self.mpc_inertia = mpc_inertia
+                               if mpc_model_path is not None else mpc_config.MODEL_PATH)
+        self.mpc_lock_angle = mpc_config.LOCK_ANGLE
+        self.mpc_inertia = (mpc_inertia if mpc_inertia is not None
+                            else mpc_config.INERTIA_SOURCE)
         self.controllers = {}
         self.observation = None
         self.mode_text_id = -1
@@ -291,7 +296,6 @@ class Viewer:
                 self.controllers["rl"] = RlController(self.target_rate, self.policy_path)
             else:
                 self.controllers["mpc"] = MpcController(
-                    self.target_rate,
                     model=load_mpc_model(self.mpc_model_path, self.mpc_inertia),
                     lock_angle=self.mpc_lock_angle)
         return self.controllers[self.mode]
@@ -498,15 +502,17 @@ def main() -> int:
     parser.add_argument("--mode", choices=("torque", "pid", "rl", "mpc"), default="torque",
                         help="初始模式：直接力矩、PID 目标位置、策略网络目标位置或 MPC 目标位置")
     parser.add_argument("--target-rate", type=float, default=None,
-                        help="目标位置模式下按住按键时目标位置速度，rad/s")
+                        help="PID 与策略模式下按住按键时目标位置速度，rad/s；"
+                             "MPC 的目标速度由 mpc/ui_mpc_config.py 给出")
     parser.add_argument("--policy", default=None,
                         help="策略模式使用的检查点路径，默认 data/rl_final.pt")
-    parser.add_argument("--mpc-model", type=Path, default=DEFAULT_MPC_MODEL,
+    parser.add_argument("--mpc-model", type=Path, default=mpc_config.MODEL_PATH,
                         help="MPC 模式使用的辨识模型 npz（含 56 维 model 字段），"
-                             "默认 data/roll_locked_model_real.npz")
-    parser.add_argument("--mpc-inertia", choices=("cad", "identified"), default=MPC_INERTIA,
+                             "默认取 mpc/ui_mpc_config.py 的 MODEL_PATH")
+    parser.add_argument("--mpc-inertia", choices=("cad", "identified"),
+                        default=mpc_config.INERTIA_SOURCE,
                         help="MPC 模型惯量来源：cad 使用 CAD 先验，identified 使用辨识值；"
-                             "默认 cad")
+                             "默认取 mpc/ui_mpc_config.py 的 INERTIA_SOURCE")
     parser.add_argument("--lock-roll", action="store_true",
                         help="无界面模式下在中途锁定 roll 轴，末尾解锁，用于自检")
     parser.add_argument("--slope-angle", type=float, default=0.0,

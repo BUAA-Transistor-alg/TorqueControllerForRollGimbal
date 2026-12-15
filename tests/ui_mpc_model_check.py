@@ -11,10 +11,11 @@ sys.path.insert(0, str(ROOT / "python" / "visualization"))
 
 import params
 import ui
+from mpc import ui_mpc_config as mpc_config
 
-raw = np.load(ui.DEFAULT_MPC_MODEL)["model"]
-hybrid = ui.load_mpc_model(ui.DEFAULT_MPC_MODEL)
-identified = ui.load_mpc_model(ui.DEFAULT_MPC_MODEL, inertia="identified")
+raw = np.load(mpc_config.MODEL_PATH)["model"]
+hybrid = ui.load_mpc_model(mpc_config.MODEL_PATH)
+identified = ui.load_mpc_model(mpc_config.MODEL_PATH, inertia="identified")
 
 for joint in range(4):
     if abs(hybrid.mass[joint] - raw[joint]) > 1e-12:

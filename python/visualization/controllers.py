@@ -20,7 +20,8 @@ import gimbal_dynamics as gd
 import params
 from mpc.controller import LIMITS as MPC_LIMITS
 from mpc.controller import LIMIT_MARGIN as MPC_LIMIT_MARGIN
-from mpc.controller import make_roll_locked_controller
+from mpc.controller import RollLockedMpcController
+from mpc import ui_mpc_config as mpc_config
 from target_sequence import TargetSequence
 
 
@@ -85,10 +86,11 @@ class TorqueController(Controller):
 class TargetController(Controller):
     """带目标位置的控制器：按住按键以固定速度移动目标，目标按 bounds 限幅。"""
 
-    def __init__(self, target_rate: float):
+    def __init__(self, target_rate: float,
+                 bounds: list[tuple[float, float]] | None = None):
         self.target_rate = float(target_rate)
         self.target = [0.0, 0.0, 0.0, 0.0]
-        self.bounds = target_bounds()
+        self.bounds = target_bounds() if bounds is None else bounds
 
     def reset(self, observation: dict) -> None:
         self.target = self.clamp([float(value) for value in observation["angle"]])
@@ -180,16 +182,41 @@ class MpcController(TargetController):
     求解器在原始四自由度模型上按 lock_angle 合并 roll 轴，只优化大 yaw、小 yaw、pitch
     三个关节；返回的四维力矩中 roll 分量固定为零。目标序列仍保持四维供界面显示，
     压入求解器的目标取大 yaw、小 yaw、pitch 三个分量。roll 目标始终等于 lock_angle。
-    目标位置限幅由 target_bounds 给出，大 yaw 取 ±π，其余三轴限制在硬限位内侧 0.07 rad，
-    与代价里的软限位一致。预测步数、迭代上限与代价权重取 mpc.controller 的 robust
-    参数集合（20 步、12 次迭代）。
+    控制器的求解参数与目标限幅取自 mpc.ui_mpc_config；模型路径与惯量来源由界面从同一配置
+    读取后传入模型。
     """
 
-    def __init__(self, target_rate: float, model=None, lock_angle: float = 0.0):
-        super().__init__(target_rate)
+    def __init__(self, target_rate: float | None = None, model=None,
+                 lock_angle: float | None = None):
+        if target_rate is None:
+            target_rate = mpc_config.TARGET_RATE
+        if lock_angle is None:
+            lock_angle = mpc_config.LOCK_ANGLE
+        lock_angle = float(lock_angle)
+        bounds = [mpc_config.TARGET_BOUNDS[0], (lock_angle, lock_angle),
+                  mpc_config.TARGET_BOUNDS[1], mpc_config.TARGET_BOUNDS[2]]
+        super().__init__(target_rate, bounds=bounds)
         self.model = gd.make_model() if model is None else model
-        self.lock_angle = float(lock_angle)
-        self.mpc = make_roll_locked_controller(self.model, "robust", self.lock_angle)
+        self.lock_angle = lock_angle
+        self.dt = float(mpc_config.CONTROL_DT)
+        lower = np.asarray([bound[0] for bound in mpc_config.TARGET_BOUNDS], dtype=float)
+        upper = np.asarray([bound[1] for bound in mpc_config.TARGET_BOUNDS], dtype=float)
+        margin = np.full(3, float(mpc_config.LIMIT_MARGIN))
+        weights = {
+            "angle_weights": np.asarray(mpc_config.ANGLE_WEIGHTS, dtype=float),
+            "velocity_weights": np.asarray(mpc_config.VELOCITY_WEIGHTS, dtype=float),
+            "torque_weights": np.asarray(mpc_config.TORQUE_WEIGHTS, dtype=float),
+            "torque_rate_weights": np.asarray(mpc_config.TORQUE_RATE_WEIGHTS, dtype=float),
+            "limit_weights": np.asarray(mpc_config.LIMIT_WEIGHTS, dtype=float),
+            "limit_lower": lower - margin,
+            "limit_upper": upper + margin,
+            "limit_margin": margin,
+        }
+        self.mpc = RollLockedMpcController(
+            self.model, locked_angle=self.lock_angle, horizon=mpc_config.HORIZON,
+            torque_limit=mpc_config.TORQUE_LIMIT, weights=weights,
+            max_iter=mpc_config.MAX_ITER, tolerance=mpc_config.TOLERANCE,
+            refinement=mpc_config.REFINEMENT, dt=self.dt)
         self.targets = TargetSequence(self.mpc.horizon, self.target)
 
     def reset(self, observation: dict) -> None:
@@ -204,7 +231,7 @@ class MpcController(TargetController):
 
     def command(self, observation: dict, inputs: list[tuple[int, float]],
                 dt: float) -> list[float]:
-        self.move_target(inputs, dt)
+        self.move_target(inputs, self.dt)
         self.targets.push(self.target)
         angle = np.asarray(observation["angle"], dtype=float)
         velocity = np.asarray(observation["velocity"], dtype=float)
