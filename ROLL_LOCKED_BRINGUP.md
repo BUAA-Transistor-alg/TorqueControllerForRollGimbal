@@ -247,7 +247,8 @@ model = gd.make_model(raw[0:4], raw[4:16].reshape(4, 3), raw[16:40].reshape(4, 6
 - 三自由度 MPC：`tcrg_roll_locked_mpc_create` 按给定锁定角合并原始四自由度模型，支持与四自由度 MPC 相同的代价权重、软限位、力矩上限、热启动和复位；界面 `--mode mpc` 使用它，锁定角取 [ui_mpc_config.py](python/mpc/ui_mpc_config.py) 的 `LOCK_ANGLE`。`tcrg_mpc_*` 仍按四自由度模型预测，仅用于四自由度控制或对照实验。
 - 界面默认 MPC 的全部参数集中在 [python/mpc/ui_mpc_config.py](python/mpc/ui_mpc_config.py)：模型路径、惯量来源、锁定角、目标速度、控制步长、预测步数、迭代上限、收敛阈值、力矩上限、代价权重、目标限幅与软限位边距。控制器、目标生成与模型加载都只从该文件读取这些值。
 - 界面 MPC 默认使用辨识的质量、质心、安装偏置与阻尼，惯量取 CAD 先验；实车大角度释放试验表明辨识得到的 roll、小 yaw、pitch 惯量远大于 CAD，直接用于闭环预测会使 pitch 进入极限环。`--mpc-inertia identified` 可切回纯辨识惯量用于对照。
-- 三自由度 pitch 使用独立的速度、力矩与力矩变化率权重；实车把手动拉到最高机械限位后释放时，这组阻尼权重可以避免 pitch 持续振荡。
+- 三自由度 pitch 使用独立的角度、速度、力矩与力矩变化率权重；实车把手动拉到最高机械限位后释放时，这组权重可以避免 pitch 持续振荡，同时保留抬头所需的角度跟踪能力。
+- 三自由度 MPC 输出先给 pitch 叠加固定力矩偏置 `PITCH_TORQUE_BIAS`，再叠加按关节的积分项：误差绝对值不超过 `INTEGRAL_THRESHOLD` 时按 `INTEGRAL_GAIN` 累积，积分力矩限制在 `INTEGRAL_LIMIT`，误差超过阈值时清零；输出总力矩按 `TORQUE_LIMIT` 限幅。偏置与积分项用于消除模型失配造成的稳态误差，偏置同时缩短启动时的积分建立时间。
 - 界面目标限幅为 [ui_mpc_config.py](python/mpc/ui_mpc_config.py) 中的 `TARGET_BOUNDS`，软限位下界取目标下界减 `LIMIT_MARGIN`、上界取目标上界加 `LIMIT_MARGIN`。
 - 状态输入取 `observation.angle`、`velocity`、`slope_angle`、`slope_direction`、`base_yaw`、`base_yaw_rate`、`base_yaw_acceleration`。`base_acceleration` 目前由 [robot_ipc.h:27](include/robot_ipc/robot_ipc.h#L27) 置零，底盘线加速度可用之前不进入模型。
 - 控制周期 10 ms。实车环境按绝对时刻定时，计算超出一个周期时缩短预测步数或降低迭代次数，保持节拍。

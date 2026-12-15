@@ -182,8 +182,8 @@ class MpcController(TargetController):
     求解器在原始四自由度模型上按 lock_angle 合并 roll 轴，只优化大 yaw、小 yaw、pitch
     三个关节；返回的四维力矩中 roll 分量固定为零。目标序列仍保持四维供界面显示，
     压入求解器的目标取大 yaw、小 yaw、pitch 三个分量。roll 目标始终等于 lock_angle。
-    控制器的求解参数与目标限幅取自 mpc.ui_mpc_config；模型路径与惯量来源由界面从同一配置
-    读取后传入模型。
+    控制器的求解参数、目标限幅、pitch 固定力矩偏置与积分参数取自 mpc.ui_mpc_config；模型路径与惯量
+    来源由界面从同一配置读取后传入模型。MPC 力矩之后叠加 pitch 固定偏置与积分项，误差超过阈值时积分清零。
     """
 
     def __init__(self, target_rate: float | None = None, model=None,
@@ -217,6 +217,11 @@ class MpcController(TargetController):
             torque_limit=mpc_config.TORQUE_LIMIT, weights=weights,
             max_iter=mpc_config.MAX_ITER, tolerance=mpc_config.TOLERANCE,
             refinement=mpc_config.REFINEMENT, dt=self.dt)
+        self.pitch_torque_bias = float(mpc_config.PITCH_TORQUE_BIAS)
+        self.integral_gain = np.asarray(mpc_config.INTEGRAL_GAIN, dtype=float)
+        self.integral_limit = np.asarray(mpc_config.INTEGRAL_LIMIT, dtype=float)
+        self.integral_threshold = float(mpc_config.INTEGRAL_THRESHOLD)
+        self.integral_bias = np.zeros(3)
         self.targets = TargetSequence(self.mpc.horizon, self.target)
 
     def reset(self, observation: dict) -> None:
@@ -224,6 +229,7 @@ class MpcController(TargetController):
         self.target[1] = self.lock_angle
         self.targets.reset(self.target)
         self.mpc.reset()
+        self.integral_bias[:] = 0.0
 
     def move_target(self, inputs: list[tuple[int, float]], dt: float) -> None:
         super().move_target([pair for pair in inputs if pair[0] != 1], dt)
@@ -239,6 +245,24 @@ class MpcController(TargetController):
         target = self.targets.predictions[:, [0, 2, 3]]
         torque = self.mpc.command(angle[[0, 2, 3]], velocity[[0, 2, 3]], target,
                                   terrain, base)
+        torque = np.asarray(torque, dtype=float).copy()
+        torque[2] += self.pitch_torque_bias
+        target3 = np.asarray([self.target[0], self.target[2], self.target[3]], dtype=float)
+        error = target3 - angle[[0, 2, 3]]
+        torque_limit = np.asarray(mpc_config.TORQUE_LIMIT, dtype=float)
+        for index in range(3):
+            if abs(error[index]) > self.integral_threshold:
+                self.integral_bias[index] = 0.0
+                continue
+            candidate_bias = np.clip(
+                self.integral_bias[index]
+                + self.integral_gain[index] * error[index] * self.dt,
+                -self.integral_limit[index], self.integral_limit[index])
+            candidate_torque = torque[index] + candidate_bias
+            if abs(candidate_torque) <= torque_limit[index] + 1e-12:
+                self.integral_bias[index] = candidate_bias
+        torque = torque + self.integral_bias
+        torque = np.clip(torque, -torque_limit, torque_limit)
         return [float(torque[0]), 0.0, float(torque[1]), float(torque[2])]
 
     @property

@@ -18,6 +18,7 @@ EXPECTED_NAMES = {
     "REFINEMENT", "HORIZON", "MAX_ITER", "TOLERANCE", "TORQUE_LIMIT",
     "ANGLE_WEIGHTS", "VELOCITY_WEIGHTS", "TORQUE_WEIGHTS", "TORQUE_RATE_WEIGHTS",
     "LIMIT_WEIGHTS", "TARGET_BOUNDS", "LIMIT_MARGIN",
+    "PITCH_TORQUE_BIAS", "INTEGRAL_GAIN", "INTEGRAL_LIMIT", "INTEGRAL_THRESHOLD",
 }
 
 
@@ -63,6 +64,12 @@ def main() -> None:
             and np.allclose(weights["limit_lower"], lower - margin)
             and np.allclose(weights["limit_upper"], upper + margin)):
         raise RuntimeError("MPC 软限位边界没有由目标限幅与边距计算")
+    if (controller.pitch_torque_bias != config.PITCH_TORQUE_BIAS
+            or not np.allclose(controller.integral_gain, config.INTEGRAL_GAIN)
+            or not np.allclose(controller.integral_limit, config.INTEGRAL_LIMIT)
+            or controller.integral_threshold != config.INTEGRAL_THRESHOLD
+            or not np.allclose(controller.integral_bias, 0.0)):
+        raise RuntimeError("MPC 偏置或积分参数没有取配置")
     print("界面默认 MPC 配置校验通过：全部参数来自 mpc.ui_mpc_config")
 
 
