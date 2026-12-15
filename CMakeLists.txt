@@ -90,6 +90,11 @@ if(GIMBAL_DYNAMICS_BUILD_TESTS)
     target_compile_options(mpc_check PRIVATE -Wall -Wextra)
     add_test(NAME mpc_check COMMAND mpc_check)
 
+    add_executable(roll_locked_mpc_check tests/roll_locked_mpc_check.cpp)
+    target_link_libraries(roll_locked_mpc_check PRIVATE gimbal_dynamics)
+    target_compile_options(roll_locked_mpc_check PRIVATE -Wall -Wextra)
+    add_test(NAME roll_locked_mpc_check COMMAND roll_locked_mpc_check)
+
     add_executable(concurrency_check tests/concurrency_check.cpp)
     target_link_libraries(concurrency_check PRIVATE gimbal_dynamics)
     target_compile_options(concurrency_check PRIVATE -Wall -Wextra)

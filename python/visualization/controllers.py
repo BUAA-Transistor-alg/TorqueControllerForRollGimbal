@@ -20,8 +20,7 @@ import gimbal_dynamics as gd
 import params
 from mpc.controller import LIMITS as MPC_LIMITS
 from mpc.controller import LIMIT_MARGIN as MPC_LIMIT_MARGIN
-from mpc.controller import TORQUE_LIMIT as MPC_TORQUE_LIMIT
-from mpc.controller import make_controller
+from mpc.controller import make_roll_locked_controller
 from target_sequence import TargetSequence
 
 
@@ -176,28 +175,32 @@ class RlController(TargetController):
 
 
 class MpcController(TargetController):
-    """滚动时域 MPC：按住按键移动当前目标，预测目标由滚动目标序列给出。
+    """roll 锁定三自由度滚动时域 MPC：按住按键移动当前目标，预测目标由滚动目标序列给出。
 
-    每拍求解一个固定时域最优控制问题，代价由角度跟踪、零目标的速度正则化、力矩幅值、
-    力矩变化率与关节软限位二次铰链组成，求解器在 C++ 端用反向伴随梯度完成优化。
-    目标位置的产生方式与 PID 模式相同；目标位置限幅由 target_bounds 给出，大 yaw 取 ±π，
-    其余三轴限制在硬限位内侧 0.07 rad，与代价里的软限位一致。每拍把当前目标压入长度等于预测步数加一
-    的目标序列，最旧的元素作为当前参考目标，其余元素作为后续各步的预测目标，
-    已压入的目标点数值不再变化。预测步数、迭代上限与代价权重取 mpc.controller 的
-    robust 参数集合（20 步、12 次迭代）。
+    求解器在原始四自由度模型上按 lock_angle 合并 roll 轴，只优化大 yaw、小 yaw、pitch
+    三个关节；返回的四维力矩中 roll 分量固定为零。目标序列仍保持四维供界面显示，
+    压入求解器的目标取大 yaw、小 yaw、pitch 三个分量。roll 目标始终等于 lock_angle。
+    目标位置限幅由 target_bounds 给出，大 yaw 取 ±π，其余三轴限制在硬限位内侧 0.07 rad，
+    与代价里的软限位一致。预测步数、迭代上限与代价权重取 mpc.controller 的 robust
+    参数集合（20 步、12 次迭代）。
     """
 
-    def __init__(self, target_rate: float, model=None):
+    def __init__(self, target_rate: float, model=None, lock_angle: float = 0.0):
         super().__init__(target_rate)
         self.model = gd.make_model() if model is None else model
-        self.mpc = make_controller(self.model, "robust",
-                                   torque_limit=MPC_TORQUE_LIMIT, thread_count=4)
+        self.lock_angle = float(lock_angle)
+        self.mpc = make_roll_locked_controller(self.model, "robust", self.lock_angle)
         self.targets = TargetSequence(self.mpc.horizon, self.target)
 
     def reset(self, observation: dict) -> None:
         super().reset(observation)
+        self.target[1] = self.lock_angle
         self.targets.reset(self.target)
         self.mpc.reset()
+
+    def move_target(self, inputs: list[tuple[int, float]], dt: float) -> None:
+        super().move_target([pair for pair in inputs if pair[0] != 1], dt)
+        self.target[1] = self.lock_angle
 
     def command(self, observation: dict, inputs: list[tuple[int, float]],
                 dt: float) -> list[float]:
@@ -206,9 +209,10 @@ class MpcController(TargetController):
         angle = np.asarray(observation["angle"], dtype=float)
         velocity = np.asarray(observation["velocity"], dtype=float)
         terrain, base = scenario_from(observation)
-        torque = self.mpc.command(angle, velocity, self.targets.predictions,
+        target = self.targets.predictions[:, [0, 2, 3]]
+        torque = self.mpc.command(angle[[0, 2, 3]], velocity[[0, 2, 3]], target,
                                   terrain, base)
-        return [float(value) for value in torque]
+        return [float(torque[0]), 0.0, float(torque[1]), float(torque[2])]
 
     @property
     def last_info(self):

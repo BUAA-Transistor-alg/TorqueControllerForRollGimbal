@@ -244,7 +244,7 @@ model = gd.make_model(raw[0:4], raw[4:16].reshape(4, 3), raw[16:40].reshape(4, 6
 
 - [params.py](python/params.py) 保留 CAD 先验，作为参考模型与几何来源；辨识模型单独加载。
 - 三自由度接口：`roll_locked_forward_step`、`roll_locked_inverse_dynamics`、`roll_locked_control_gradient`；状态与力矩按大 yaw、小 yaw、pitch 排列；锁定角每个控制周期传入 $\theta_r$；roll 力矩恒为 0。
-- 预测模型必须使用三自由度模型。现有 MPC 求解器 `tcrg_mpc_*` 按四自由度模型预测，roll 机械锁定时滚转方向的约束力矩与三轴耦合的预测不一致，不能直接用于 roll 锁定车辆。三自由度接口提供前向、逆动力学与控制量梯度，优化型控制器用它们组装代价与梯度。
+- 三自由度 MPC：`tcrg_roll_locked_mpc_create` 按给定锁定角合并原始四自由度模型，支持与四自由度 MPC 相同的代价权重、软限位、力矩上限、热启动和复位；界面 `--mode mpc` 使用它，锁定角固定为 0。`tcrg_mpc_*` 仍按四自由度模型预测，仅用于四自由度控制或对照实验。
 - 逐轴限幅取 `AXIS_TORQUE_LIMIT` 下标 0、2、3 的分量；软限位按 `JOINT_LIMITS` 向内收 0.07 rad（与 MPC 的 `LIMIT_MARGIN` 相同）。
 - 状态输入取 `observation.angle`、`velocity`、`slope_angle`、`slope_direction`、`base_yaw`、`base_yaw_rate`、`base_yaw_acceleration`。`base_acceleration` 目前由 [robot_ipc.h:27](include/robot_ipc/robot_ipc.h#L27) 置零，底盘线加速度可用之前不进入模型。
 - 控制周期 10 ms。实车环境按绝对时刻定时，计算超出一个周期时缩短预测步数或降低迭代次数，保持节拍。

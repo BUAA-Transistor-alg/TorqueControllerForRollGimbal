@@ -7,6 +7,7 @@
 #include "gimbal_dynamics/model_evaluation.hpp"
 #include "gimbal_dynamics/mpc_solver.hpp"
 #include "gimbal_dynamics/roll_locked.hpp"
+#include "gimbal_dynamics/roll_locked_mpc_solver.hpp"
 
 namespace {
 
@@ -125,6 +126,29 @@ tcrg::gimbal_dynamics::mpc::ConfigT<double> convert_mpc_config(const TcrgMpcConf
     return config;
 }
 
+tcrg::gimbal_dynamics::mpc::RollLockedConfig convert_roll_locked_mpc_config(
+    const TcrgRollLockedMpcConfig& source) {
+    tcrg::gimbal_dynamics::mpc::RollLockedConfig config;
+    config.horizon = source.horizon;
+    config.step = source.step;
+    config.refinement = source.refinement;
+    config.locked_angle = source.locked_angle;
+    config.max_iter = source.max_iter;
+    config.tolerance = source.tolerance;
+    for (int joint = 0; joint < 3; ++joint) {
+        config.torque_limit[joint] = source.torque_limit[joint];
+        config.loss.angle_weights[joint] = source.angle_weights[joint];
+        config.loss.velocity_weights[joint] = source.velocity_weights[joint];
+        config.loss.torque_weights[joint] = source.torque_weights[joint];
+        config.loss.torque_rate_weights[joint] = source.torque_rate_weights[joint];
+        config.loss.limit_weights[joint] = source.limit_weights[joint];
+        config.loss.limit_lower[joint] = source.limit_lower[joint];
+        config.loss.limit_upper[joint] = source.limit_upper[joint];
+        config.loss.limit_margin[joint] = source.limit_margin[joint];
+    }
+    return config;
+}
+
 }  // namespace
 
 struct TcrgContext {
@@ -139,6 +163,12 @@ struct TcrgMpc {
     TcrgMpc(const TcrgModel& source, const TcrgMpcConfig& config, int threads)
         : solver(threads, convert_model(source), convert_mpc_config(config)) {}
     tcrg::gimbal_dynamics::mpc::SolverT<double> solver;
+};
+
+struct TcrgRollLockedMpc {
+    TcrgRollLockedMpc(const TcrgModel& source, const TcrgRollLockedMpcConfig& config)
+        : solver(convert_model(source), convert_roll_locked_mpc_config(config)) {}
+    tcrg::gimbal_dynamics::mpc::RollLockedSolver solver;
 };
 
 extern "C" {
@@ -862,6 +892,79 @@ int tcrg_mpc_solve(TcrgMpc* solver, const TcrgTerrain* terrain, const TcrgBaseSt
             convert_state(*initial), convert_terrain(*terrain), convert_base(*base),
             targets.data(), velocity_targets, &result);
         for (int i = 0; i < 4; ++i) {
+            torque[i] = command[i];
+        }
+        if (info != nullptr) {
+            info->loss = result.loss;
+            info->iterations = result.iterations;
+            info->evaluations = result.evaluations;
+            info->converged = result.converged ? 1 : 0;
+            info->projected_gradient = result.projected_gradient;
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        set_error(error.what());
+        return 2;
+    }
+}
+
+TcrgRollLockedMpc* tcrg_roll_locked_mpc_create(const TcrgModel* model,
+                                               const TcrgRollLockedMpcConfig* config) {
+    if (model == nullptr || config == nullptr) {
+        set_error("参数为空指针");
+        return nullptr;
+    }
+    try {
+        return new TcrgRollLockedMpc(*model, *config);
+    } catch (const std::exception& error) {
+        set_error(error.what());
+        return nullptr;
+    }
+}
+
+void tcrg_roll_locked_mpc_destroy(TcrgRollLockedMpc* solver) { delete solver; }
+
+void tcrg_roll_locked_mpc_reset(TcrgRollLockedMpc* solver) {
+    if (solver != nullptr) {
+        solver->solver.reset();
+    }
+}
+
+int tcrg_roll_locked_mpc_solve(TcrgRollLockedMpc* solver, const TcrgTerrain* terrain,
+                               const TcrgBaseState* base,
+                               const TcrgRollLockedState* initial,
+                               const double* target_angle, const double* target_velocity,
+                               double torque[3], TcrgMpcInfo* info) {
+    if (solver == nullptr || terrain == nullptr || base == nullptr || initial == nullptr ||
+        target_angle == nullptr || torque == nullptr) {
+        set_error("参数为空指针");
+        return 1;
+    }
+    try {
+        using namespace tcrg::gimbal_dynamics;
+        const std::size_t count = solver->solver.config().horizon;
+        std::vector<roll_locked::Vector3> targets(count);
+        std::vector<roll_locked::Vector3> velocities;
+        for (std::size_t k = 0; k < count; ++k) {
+            for (int i = 0; i < 3; ++i) {
+                targets[k][i] = target_angle[k * 3 + static_cast<std::size_t>(i)];
+            }
+        }
+        const roll_locked::Vector3* velocity_targets = nullptr;
+        if (target_velocity != nullptr) {
+            velocities.resize(count);
+            for (std::size_t k = 0; k < count; ++k) {
+                for (int i = 0; i < 3; ++i) {
+                    velocities[k][i] = target_velocity[k * 3 + static_cast<std::size_t>(i)];
+                }
+            }
+            velocity_targets = velocities.data();
+        }
+        mpc::InfoT<double> result;
+        const roll_locked::Vector3 command = solver->solver.solve(
+            convert_roll_locked_state(*initial), convert_terrain(*terrain), convert_base(*base),
+            targets.data(), velocity_targets, &result);
+        for (int i = 0; i < 3; ++i) {
             torque[i] = command[i];
         }
         if (info != nullptr) {

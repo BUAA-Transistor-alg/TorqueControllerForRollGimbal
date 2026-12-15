@@ -87,6 +87,26 @@ typedef struct TcrgMpcConfig {
     double limit_margin[4];
 } TcrgMpcConfig;
 
+// roll 锁定三自由度 MPC 求解器配置。关节顺序：大 yaw、小 yaw、pitch；
+// 原始四自由度模型在创建求解器时按 locked_angle 合并，roll 关节不参与优化。
+typedef struct TcrgRollLockedMpcConfig {
+    size_t horizon;
+    double step;
+    int refinement;
+    double locked_angle;
+    double torque_limit[3];
+    int max_iter;
+    double tolerance;
+    double angle_weights[3];
+    double velocity_weights[3];
+    double torque_weights[3];
+    double torque_rate_weights[3];
+    double limit_weights[3];
+    double limit_lower[3];
+    double limit_upper[3];
+    double limit_margin[3];
+} TcrgRollLockedMpcConfig;
+
 // 单次 MPC 求解信息
 typedef struct TcrgMpcInfo {
     double loss;
@@ -97,6 +117,7 @@ typedef struct TcrgMpcInfo {
 } TcrgMpcInfo;
 
 typedef struct TcrgMpc TcrgMpc;
+typedef struct TcrgRollLockedMpc TcrgRollLockedMpc;
 
 // 创建/销毁上下文；thread_count 为参与前向仿真的总线程数（含调用线程），1 表示串行。
 TcrgContext* tcrg_context_create(int thread_count);
@@ -268,6 +289,20 @@ void tcrg_mpc_reset(TcrgMpc* solver);
 int tcrg_mpc_solve(TcrgMpc* solver, const TcrgTerrain* terrain, const TcrgBaseState* base,
                    const TcrgState* initial, const double* target_angle,
                    const double* target_velocity, double torque[4], TcrgMpcInfo* info);
+
+// 创建 roll 锁定三自由度 MPC 求解器；模型、锁定角与全部权重在创建时固定。
+TcrgRollLockedMpc* tcrg_roll_locked_mpc_create(const TcrgModel* model,
+                                               const TcrgRollLockedMpcConfig* config);
+void tcrg_roll_locked_mpc_destroy(TcrgRollLockedMpc* solver);
+void tcrg_roll_locked_mpc_reset(TcrgRollLockedMpc* solver);
+
+// 求解本拍：target_angle 长度 horizon*3（第 k 行为预测第 k+1 拍的目标），
+// target_velocity 可为空；torque 与 info 分别写回本拍三个关节的力矩与求解信息。
+int tcrg_roll_locked_mpc_solve(TcrgRollLockedMpc* solver, const TcrgTerrain* terrain,
+                               const TcrgBaseState* base,
+                               const TcrgRollLockedState* initial,
+                               const double* target_angle, const double* target_velocity,
+                               double torque[3], TcrgMpcInfo* info);
 
 // 40 个惯性基参数（每个刚体 m、h、I_o 的 10 个分量）与 4 个阻尼参数的
 // 逆动力学基矩阵。basis 的行顺序为 4 个关节力矩，列顺序为 44 个参数。

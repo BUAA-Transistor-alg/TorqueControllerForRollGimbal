@@ -147,6 +147,28 @@ class TcrgMpcConfig(ctypes.Structure):
     ]
 
 
+class TcrgRollLockedMpcConfig(ctypes.Structure):
+    """roll 锁定三自由度 MPC 求解器配置，字段顺序与 c_api.h 一致。"""
+
+    _fields_ = [
+        ("horizon", ctypes.c_size_t),
+        ("step", ctypes.c_double),
+        ("refinement", ctypes.c_int),
+        ("locked_angle", ctypes.c_double),
+        ("torque_limit", ctypes.c_double * 3),
+        ("max_iter", ctypes.c_int),
+        ("tolerance", ctypes.c_double),
+        ("angle_weights", ctypes.c_double * 3),
+        ("velocity_weights", ctypes.c_double * 3),
+        ("torque_weights", ctypes.c_double * 3),
+        ("torque_rate_weights", ctypes.c_double * 3),
+        ("limit_weights", ctypes.c_double * 3),
+        ("limit_lower", ctypes.c_double * 3),
+        ("limit_upper", ctypes.c_double * 3),
+        ("limit_margin", ctypes.c_double * 3),
+    ]
+
+
 class TcrgMpcInfo(ctypes.Structure):
     """单次 MPC 求解信息，字段顺序与 c_api.h 的 TcrgMpcInfo 一致。"""
 
@@ -320,6 +342,37 @@ def _bind_mpc() -> None:
     ]
     _lib.tcrg_mpc_solve.restype = ctypes.c_int
     _mpc_bound = True
+
+
+_roll_locked_mpc_bound = False
+
+
+def _bind_roll_locked_mpc() -> None:
+    """首次使用时绑定 roll 锁定三自由度 MPC 求解器接口。"""
+    global _roll_locked_mpc_bound
+    if _roll_locked_mpc_bound:
+        return
+    _lib.tcrg_roll_locked_mpc_create.argtypes = [
+        ctypes.POINTER(TcrgModel),
+        ctypes.POINTER(TcrgRollLockedMpcConfig),
+    ]
+    _lib.tcrg_roll_locked_mpc_create.restype = ctypes.c_void_p
+    _lib.tcrg_roll_locked_mpc_destroy.argtypes = [ctypes.c_void_p]
+    _lib.tcrg_roll_locked_mpc_destroy.restype = None
+    _lib.tcrg_roll_locked_mpc_reset.argtypes = [ctypes.c_void_p]
+    _lib.tcrg_roll_locked_mpc_reset.restype = None
+    _lib.tcrg_roll_locked_mpc_solve.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(TcrgTerrain),
+        ctypes.POINTER(TcrgBaseState),
+        ctypes.POINTER(TcrgRollLockedState),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(ctypes.c_double),
+        ctypes.POINTER(TcrgMpcInfo),
+    ]
+    _lib.tcrg_roll_locked_mpc_solve.restype = ctypes.c_int
+    _roll_locked_mpc_bound = True
 
 
 _roll_locked_bound = False
@@ -1266,6 +1319,126 @@ class MpcSolver:
             self._solver = None
 
     def __enter__(self) -> "MpcSolver":
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass
+
+
+class RollLockedMpcSolver:
+
+    """C++ 端 roll 锁定三自由度 MPC 求解器的 Python 包装。
+
+    每个控制拍调用 tcrg_roll_locked_mpc_solve：输入当前三个关节状态、地形、底盘状态与
+    未来 horizon 步目标角度，C++ 内部按 locked_angle 合并模型并完成投影 L-BFGS 优化。
+    关节顺序为大 yaw、小 yaw、pitch；torque_limit 长度为 3。热启动解与上一拍实际力矩由
+    求解器内部维护，reset() 清除。
+    """
+
+    def __init__(self, model: TcrgModel, locked_angle: float = 0.0, horizon: int = 20,
+                 step: float = 0.01, refinement: int = 2,
+                 torque_limit: Sequence[float] | None = None,
+                 max_iter: int = 30, tolerance: float = 1e-4,
+                 weights: dict | None = None):
+        if torque_limit is None:
+            limits = default_params.AXIS_TORQUE_LIMIT
+            torque_limit = (limits[0], limits[2], limits[3])
+        self.model = model
+        self.locked_angle = float(locked_angle)
+        self.horizon = int(horizon)
+        self.torque_limit = np.asarray(torque_limit, dtype=float)
+        if self.torque_limit.shape != (3,):
+            raise ValueError("torque_limit 形状必须为 (3,)")
+        if (not np.all(np.isfinite(self.torque_limit))
+                or np.any(self.torque_limit <= 0.0)):
+            raise ValueError("torque_limit 各分量必须是大于 0 的有限值")
+        config = TcrgRollLockedMpcConfig()
+        config.horizon = self.horizon
+        config.step = float(step)
+        config.refinement = int(refinement)
+        config.locked_angle = self.locked_angle
+        config.max_iter = int(max_iter)
+        for joint, value in enumerate(self.torque_limit):
+            config.torque_limit[joint] = float(value)
+        config.tolerance = float(tolerance)
+        weights = {} if weights is None else dict(weights)
+        for name in ("angle_weights", "velocity_weights", "torque_weights",
+                     "torque_rate_weights", "limit_weights"):
+            field = getattr(config, name)
+            for joint, value in enumerate(_weights3(weights.get(name), name)):
+                field[joint] = value
+        for joint, value in enumerate(_weights3(weights.get("limit_lower"), "limit_lower",
+                                               float("-inf"))):
+            config.limit_lower[joint] = value
+        for joint, value in enumerate(_weights3(weights.get("limit_upper"), "limit_upper",
+                                               float("inf"))):
+            config.limit_upper[joint] = value
+        for joint, value in enumerate(_weights3(weights.get("limit_margin"), "limit_margin")):
+            config.limit_margin[joint] = value
+        _bind_roll_locked_mpc()
+        self._solver = _lib.tcrg_roll_locked_mpc_create(ctypes.byref(model),
+                                                        ctypes.byref(config))
+        if not self._solver:
+            raise _error()
+
+    def reset(self) -> None:
+        """清空热启动解与上一拍力矩，供回合切换使用。"""
+        _lib.tcrg_roll_locked_mpc_reset(self._solver)
+
+    def solve(self, initial: TcrgRollLockedState, terrain: TcrgTerrain, base: TcrgBaseState,
+              target_angle: Sequence[Sequence[float]],
+              target_velocity: Sequence[Sequence[float]] | None = None):
+        """求解本拍，返回 (力矩[3], 求解信息字典)。
+
+        target_angle 形状为 (horizon, 3)，第 k 行为预测第 k+1 拍的目标；
+        target_velocity 可以为空，为空时角速度目标取零。
+        """
+        targets = np.asarray(target_angle, dtype=float)
+        if targets.shape != (self.horizon, 3):
+            raise ValueError(f"target_angle 形状必须为 ({self.horizon}, 3)")
+        target_array = (ctypes.c_double * (self.horizon * 3))(*targets.reshape(-1).tolist())
+        velocity_array = None
+        if target_velocity is not None:
+            velocities = np.asarray(target_velocity, dtype=float)
+            if velocities.shape != (self.horizon, 3):
+                raise ValueError(f"target_velocity 形状必须为 ({self.horizon}, 3)")
+            velocity_array = (ctypes.c_double * (self.horizon * 3))(
+                *velocities.reshape(-1).tolist())
+        torque = (ctypes.c_double * 3)()
+        info = TcrgMpcInfo()
+        result = _lib.tcrg_roll_locked_mpc_solve(
+            self._solver,
+            ctypes.byref(terrain),
+            ctypes.byref(base),
+            ctypes.byref(initial),
+            target_array,
+            velocity_array,
+            torque,
+            ctypes.byref(info),
+        )
+        if result != 0:
+            raise _error()
+        info_dict = {
+            "loss": float(info.loss),
+            "iterations": int(info.iterations),
+            "evaluations": int(info.evaluations),
+            "converged": bool(info.converged),
+            "projected_gradient": float(info.projected_gradient),
+        }
+        return np.array([torque[i] for i in range(3)], dtype=float), info_dict
+
+    def close(self) -> None:
+        if getattr(self, "_solver", None):
+            _lib.tcrg_roll_locked_mpc_destroy(self._solver)
+            self._solver = None
+
+    def __enter__(self) -> "RollLockedMpcSolver":
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:

@@ -13,8 +13,8 @@ C++ 端完成代价组装、反向伴随梯度、投影 L-BFGS 与箱约束，�
 由求解器内部维护。hinge_i 为关节软限位二次铰链（关节 1 为无限位大 yaw，不设铰链；
 其余关节按 gimbal_env 的硬限位向内收 0.07 rad）。
 
-控制器参数以命名集合给出：current 为界面与实车当前使用的参数，robust 为参数失真
-鲁棒性实验调出的另一套参数；两套数值各自保留，默认构造仍使用本文件顶部的默认值。
+控制器参数以命名集合给出：robust 为参数失真鲁棒性实验调出的参数，界面 MPC 使用这一组；
+current 为另一套默认参数，供其他调用方选择；两套数值各自保留，默认构造仍使用本文件顶部的默认值。
 """
 
 from __future__ import annotations
@@ -126,9 +126,8 @@ class MpcController:
         self.solver.close()
 
 
-# 控制器参数集合。current 为界面与实车当前使用的参数（与
-# python/visualization/controllers.py 的 HORIZON=15、MAX_ITER=8 一致），robust 为
-# 参数失真鲁棒性实验调出的另一套参数；两套数值各自保留，互不覆盖。
+# 控制器参数集合。robust 为界面 MPC 当前使用的参数，current 为另一套默认参数；
+# 两套数值各自保留，互不覆盖。
 def current_parameters() -> dict:
     """当前控制器参数：预测 15 步、每拍最多迭代 8 次，代价权重取默认值。"""
     return {"horizon": 15, "max_iter": 8, "tolerance": TOLERANCE,
@@ -169,3 +168,98 @@ def make_controller(model: gd.TcrgModel, parameter_set: str = "current",
     parameters = controller_parameters(parameter_set)
     return MpcController(model, torque_limit=torque_limit,
                          thread_count=thread_count, **parameters)
+
+# roll 锁定三自由度控制器使用的关节编号与力矩上限，顺序为大 yaw、小 yaw、pitch。
+ROLL_LOCKED_JOINTS = (0, 2, 3)
+ROLL_LOCKED_TORQUE_LIMIT = np.asarray(TORQUE_LIMIT, dtype=float)[list(ROLL_LOCKED_JOINTS)]
+
+
+def roll_locked_parameters(name: str = "robust") -> dict:
+    """按名称返回三自由度控制器的预测步数、迭代上限、收敛阈值与代价权重。"""
+    parameters = controller_parameters(name)
+    weights = parameters["weights"]
+    locked = {
+        key: (np.asarray(value, dtype=float)[list(ROLL_LOCKED_JOINTS)].copy()
+              if isinstance(value, np.ndarray) else value)
+        for key, value in weights.items()}
+    return {
+        "horizon": parameters["horizon"],
+        "max_iter": parameters["max_iter"],
+        "tolerance": parameters["tolerance"],
+        "weights": locked,
+    }
+
+
+class RollLockedMpcController:
+    """roll 锁定三自由度 MPC：每个控制拍调用 C++ 求解器，返回三个关节力矩。"""
+
+    def __init__(self, model: gd.TcrgModel, locked_angle: float = 0.0,
+                 horizon: int = HORIZON,
+                 torque_limit: Sequence[float] | None = None,
+                 weights: dict | None = None,
+                 max_iter: int = MAX_ITER, tolerance: float = TOLERANCE,
+                 refinement: int = REFINEMENT, dt: float = DT):
+        if torque_limit is None:
+            torque_limit = ROLL_LOCKED_TORQUE_LIMIT
+        if weights is None:
+            weights = roll_locked_parameters("robust")["weights"]
+        self.model = model
+        self.locked_angle = float(locked_angle)
+        self.horizon = int(horizon)
+        self.torque_limit = np.asarray(torque_limit, dtype=float)
+        self.max_iter = int(max_iter)
+        self.tolerance = float(tolerance)
+        self.refinement = int(refinement)
+        self.dt = float(dt)
+        self.solver = gd.RollLockedMpcSolver(
+            model, locked_angle=self.locked_angle, horizon=self.horizon,
+            step=self.dt, refinement=self.refinement, torque_limit=self.torque_limit,
+            max_iter=self.max_iter, tolerance=self.tolerance, weights=weights)
+        self.last_info = {}
+        self._last_command = np.zeros(3)
+
+    @property
+    def last_torque(self) -> np.ndarray:
+        return self._last_command.copy()
+
+    def reset(self) -> None:
+        """清空热启动解与上一拍力矩，供回合切换使用。"""
+        self.solver.reset()
+        self.last_info = {}
+        self._last_command = np.zeros(3)
+
+    def command(self, angle, velocity, target_angle,
+                terrain: gd.TcrgTerrain, base: gd.TcrgBaseState) -> np.ndarray:
+        """输入三个关节状态与预测目标，返回本拍三个关节力矩。"""
+        angle = np.asarray(angle, dtype=float)
+        velocity = np.asarray(velocity, dtype=float)
+        target = np.asarray(target_angle, dtype=float)
+        if angle.shape != (3,) or velocity.shape != (3,):
+            raise ValueError("roll 锁定控制器的状态形状必须为 (3,)")
+        if target.shape != (self.horizon, 3):
+            raise ValueError(f"target_angle 形状必须为 ({self.horizon}, 3)")
+        initial = gd.make_roll_locked_state(angle, velocity)
+        started = time.perf_counter()
+        command, info = self.solver.solve(initial, terrain, base, target)
+        info["solve_time"] = time.perf_counter() - started
+        self.last_info = info
+        self._last_command = np.asarray(command, dtype=float)
+        return self._last_command
+
+    def solve(self, angle, velocity, target_angle,
+              terrain: gd.TcrgTerrain, base: gd.TcrgBaseState) -> np.ndarray:
+        """与 command 等价。"""
+        return self.command(angle, velocity, target_angle, terrain, base)
+
+    def close(self) -> None:
+        self.solver.close()
+
+
+def make_roll_locked_controller(model: gd.TcrgModel, parameter_set: str = "robust",
+                                locked_angle: float = 0.0) -> RollLockedMpcController:
+    """按参数集合构造 roll 锁定三自由度控制器。"""
+    parameters = roll_locked_parameters(parameter_set)
+    return RollLockedMpcController(
+        model, locked_angle=locked_angle, horizon=parameters["horizon"],
+        torque_limit=ROLL_LOCKED_TORQUE_LIMIT, weights=parameters["weights"],
+        max_iter=parameters["max_iter"], tolerance=parameters["tolerance"])

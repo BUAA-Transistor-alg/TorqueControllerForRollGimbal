@@ -85,7 +85,7 @@ def check_mpc_targets():
     def record(angle, velocity, target_angle, terrain, base):
         captured.append((np.array(target_angle, dtype=float),
                          controller.targets.predictions.copy()))
-        return np.zeros(4)
+        return np.zeros(3)
 
     try:
         controller.mpc.command = record
@@ -96,11 +96,12 @@ def check_mpc_targets():
             raise RuntimeError(f"MPC 求解调用次数错误：{len(captured)}")
         horizon = controller.mpc.horizon
         for index, (target_angle, predictions) in enumerate(captured):
-            if target_angle.shape != (horizon, 4):
+            if target_angle.shape != (horizon, 3):
                 raise RuntimeError(f"MPC 预测目标形状错误：{target_angle.shape}")
-            if not np.array_equal(target_angle, predictions):
+            expected = predictions[:, [0, 2, 3]]
+            if not np.array_equal(target_angle, expected):
                 raise RuntimeError("MPC 求解使用的预测目标与滚动目标序列不一致")
-            if not np.allclose(target_angle[-1], [0.01 * (index + 1), 0.0, 0.0, 0.0]):
+            if not np.allclose(target_angle[-1], [0.01 * (index + 1), 0.0, 0.0]):
                 raise RuntimeError("预测目标尾端不是当前目标")
         for previous, current in zip(captured[:-1], captured[1:]):
             if not np.allclose(current[0][:-1], previous[0][1:]):
@@ -109,7 +110,7 @@ def check_mpc_targets():
         for _ in range(horizon + 1):
             controller.command(observation(), [], DT)
         final = captured[-1][0]
-        if not np.allclose(final, np.array([0.03, 0.0, 0.0, 0.0])):
+        if not np.allclose(final, np.array([0.03, 0.0, 0.0])):
             raise RuntimeError("松开按键后预测目标仍在变化")
         if np.max(np.abs(final)) > 0.03 + 1.0e-12:
             raise RuntimeError("预测目标超出了已压入的目标点")

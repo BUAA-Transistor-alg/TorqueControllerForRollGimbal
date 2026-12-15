@@ -11,7 +11,7 @@ GimbalEnv；换成真实世界控制时实现同一个接口并在创建 Viewer 
   5 / 6   关节 3  同上
   7 / 8   关节 4  同上
   m       在直接力矩、PID 目标位置、策略网络目标位置、MPC 目标位置四种模式间切换
-  l       锁定/解锁 roll 轴（仅仿真后端；锁定在当前实际角度）
+  l       锁定/解锁 roll 轴（仅仿真后端；MPC 模式固定为锁定）
   r       回到零位
   q/ESC   退出
 
@@ -26,9 +26,12 @@ PID 模式与 MPC 模式的目标位置限幅相同：大 yaw 取 ±π，其余�
 作为当前参考目标，其余 20 个元素作为未来 0.2 s 的预瞄目标，已压入的目标点数值不再变化；按训练时
 的 142 维观测布局输出归一化动作，再乘以标称电机力矩系数得到力矩。
 
-MPC 模式使用实车辨识模型（默认 data/roll_locked_model_real.npz，可通过 --mpc-model 指定）求解固定时域最优控制问题，
-代价包含角度跟踪、零目标的速度正则化、力矩幅值、力矩变化率与关节软限位，求解器在 C++ 端用反向伴随梯度完成优化；
-目标位置同样由按键以固定速度移动，未来目标由滚动目标序列给出，每拍只新增尾端的当前目标。
+MPC 模式使用实车辨识模型（默认 data/roll_locked_model_real.npz，可通过 --mpc-model 指定），并在 3 自由度
+roll 锁定模型上求解固定时域最优控制问题：roll 锁定角固定为 0，只优化大 yaw、小 yaw、pitch，返回的
+roll 力矩为零；仿真后端在 MPC 模式下会自动把 roll 锁定到 0，实车后端不修改机器人服务端的 roll 锁定状态，
+只把 roll 作为锁定角 0 的模型轴并输出零 roll 力矩。代价包含角度跟踪、零目标的速度正则化、
+力矩幅值、力矩变化率与关节软限位，求解器在 C++ 端用反向伴随梯度完成优化；目标位置同样由按键以固定速度
+移动，未来目标由滚动目标序列给出，每拍只新增尾端的当前目标。
 
 界面按观测中的坡度、坡向与底盘 yaw 计算底盘姿态 R0 = R_G R_z(ψ)，地面、基座与四个刚体都画在
 该姿态下。仿真后端可在启动时设置坡度、坡向、底盘 yaw 与参考点加速度；实机后端每个控制拍用头部
@@ -74,6 +77,7 @@ from controllers import MpcController, PidController, RlController, TorqueContro
 
 DEFAULT_POLICY = Path(__file__).resolve().parents[2] / "data" / "rl_final.pt"
 DEFAULT_MPC_MODEL = Path(__file__).resolve().parents[2] / "data" / "roll_locked_model_real.npz"
+MPC_LOCK_ANGLE = 0.0
 STEP = 0.01  # 仿真步长（100 Hz），与仿真后端一致
 FRAME_DT = STEP
 
@@ -253,6 +257,7 @@ class Viewer:
         self.policy_path = Path(policy_path) if policy_path else DEFAULT_POLICY
         self.mpc_model_path = (Path(mpc_model_path)
                                if mpc_model_path is not None else DEFAULT_MPC_MODEL)
+        self.mpc_lock_angle = MPC_LOCK_ANGLE
         self.controllers = {}
         self.observation = None
         self.mode_text_id = -1
@@ -271,24 +276,38 @@ class Viewer:
                 self.controllers["rl"] = RlController(self.target_rate, self.policy_path)
             else:
                 self.controllers["mpc"] = MpcController(
-                    self.target_rate, model=load_mpc_model(self.mpc_model_path))
+                    self.target_rate, model=load_mpc_model(self.mpc_model_path),
+                    lock_angle=self.mpc_lock_angle)
         return self.controllers[self.mode]
 
     def reset(self) -> None:
         self.roll_locked = False
         self.locked_roll_angle = None
         self.pressed.clear()
+        initial_angle = [0.0] * 4
+        if self.mode == "mpc":
+            initial_angle[1] = self.mpc_lock_angle
         config = {
-            "angle": [0.0] * 4,
+            "angle": initial_angle,
             "velocity": [0.0] * 4,
             "terrain": dict(self.terrain_config),
             "base": dict(self.base_config),
         }
         self.observation = self.env.reset(config)
         self.controller()
+        self._lock_roll_for_mpc()
         for controller in self.controllers.values():
             controller.reset(self.observation)
+        self._enforce_roll_target()
         self.update_visuals()
+
+    def _lock_roll_for_mpc(self) -> None:
+        if self.mode != "mpc" or not self.lock_available or self.roll_locked:
+            return
+        self.env.lock_roll()
+        self.roll_locked = True
+        self.observation = self.env.observation()
+        self.locked_roll_angle = float(self.observation["angle"][1])
 
     def inputs(self) -> list[tuple[int, float]]:
         pairs = [KEY_JOINT[key] for key in self.pressed]
@@ -297,15 +316,17 @@ class Viewer:
         return pairs
 
     def _enforce_roll_target(self) -> None:
-        if not self.roll_locked or self.locked_roll_angle is None:
-            return
         controller = self.controllers.get(self.mode)
         target = getattr(controller, "target", None)
-        if target is not None:
+        if target is None:
+            return
+        if self.mode == "mpc":
+            target[1] = float(controller.lock_angle)
+        elif self.roll_locked and self.locked_roll_angle is not None:
             target[1] = float(self.locked_roll_angle)
 
     def toggle_roll_lock(self) -> None:
-        if not self.lock_available:
+        if not self.lock_available or self.mode == "mpc":
             return
         if self.roll_locked:
             self.env.unlock_roll()
@@ -335,6 +356,7 @@ class Viewer:
                 self.pressed.clear()
                 modes = ("torque", "pid", "rl", "mpc")
                 self.mode = modes[(modes.index(self.mode) + 1) % len(modes)]
+                self._lock_roll_for_mpc()
                 self.controller().reset(self.observation)
                 self._enforce_roll_target()
                 continue
@@ -504,10 +526,13 @@ def main() -> int:
                 viewer.step()
             if arguments.lock_roll:
                 print("roll lock available:", viewer.lock_available)
-                print("roll locked after run:", viewer.roll_locked)
-                if viewer.roll_locked:
-                    viewer.toggle_roll_lock()
-                print("roll locked after unlock:", viewer.roll_locked)
+                if viewer.mode == "mpc":
+                    print("roll locked by 3DOF MPC:", viewer.roll_locked)
+                else:
+                    print("roll locked after run:", viewer.roll_locked)
+                    if viewer.roll_locked:
+                        viewer.toggle_roll_lock()
+                    print("roll locked after unlock:", viewer.roll_locked)
             angles = viewer.observation["angle"]
             velocities = viewer.observation["velocity"]
             print("mode:", viewer.mode)
@@ -529,7 +554,7 @@ def main() -> int:
             return 0
         print("键盘：1/2 关节1，3/4 关节2，5/6 关节3，7/8 关节4；"
               "力矩模式输出 ±1 N·m，目标位置模式移动目标位置；"
-              "m 循环切换 力矩/PID/策略/MPC 模式；l 锁定/解锁 roll 轴（仅仿真）；"
+              "m 循环切换 力矩/PID/策略/MPC 模式；l 锁定/解锁 roll 轴（仅仿真，MPC 模式固定锁定）；"
               "r 复位；q/ESC 退出")
         next_frame = time.perf_counter()
         while True:
