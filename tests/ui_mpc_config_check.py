@@ -22,7 +22,7 @@ EXPECTED_NAMES = {
     "DISTURBANCE_TIME_CONSTANT", "DISTURBANCE_LIMIT", "DISTURBANCE_INCREMENT_LIMIT",
     "DISTURBANCE_LEAK_TIME_CONSTANT", "BASE_MOTION_TIME_CONSTANT", "ANGULAR_VELOCITY_LIMIT",
     "NOTCH_ENABLE", "NOTCH_FREQ_HZ", "NOTCH_Q", "NOTCH_DEPTH_DB", "NOTCH_ON_MEASUREMENT",
-    "NOTCH_ON_TORQUE", "DELAY_COMPENSATION_STEPS",
+    "NOTCH_ON_TORQUE", "DELAY_COMPENSATION_STEPS", "PITCH_DEDICATED",
 }
 
 
@@ -105,8 +105,9 @@ def main() -> None:
                 or struct.delay_compensation_steps != int(config.DELAY_COMPENSATION_STEPS)
                 or not np.allclose(list(struct.notch_freq_hz), config.NOTCH_FREQ_HZ)
                 or abs(struct.notch_q - float(config.NOTCH_Q)) > 1e-12
-                or abs(struct.notch_depth_db - float(config.NOTCH_DEPTH_DB)) > 1e-12):
-            raise RuntimeError("C++ 配置结构的陷波或延迟补偿字段没有取配置")
+                or abs(struct.notch_depth_db - float(config.NOTCH_DEPTH_DB)) > 1e-12
+                or struct.pitch_dedicated != int(bool(config.PITCH_DEDICATED))):
+            raise RuntimeError("C++ 配置结构的陷波、延迟补偿或 pitch 独立控制字段没有取配置")
     finally:
         controller.close()
     print("界面默认 MPC 配置校验通过：全部参数来自 mpc.ui_mpc_config，不含积分、偏置与高低目标切换")

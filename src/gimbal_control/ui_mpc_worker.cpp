@@ -1,5 +1,7 @@
 #include "gimbal_control/ui_mpc_worker.h"
 
+#include "gimbal_control/pitch_controller.h"
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -152,6 +154,16 @@ TcrgRollLockedMpcConfig solver_config(const TcrgUiMpcConfig& config) {
         result.limit_upper[index] = config.target_upper[index] + config.limit_margin;
         result.limit_margin[index] = config.limit_margin;
     }
+    if (config.pitch_dedicated != 0) {
+        // pitch 轴由独立控制器执行，三自由度求解器只优化 yaw 两轴；pitch 作为已知输入
+        // 通过 torque_offset 进入预测，避免求解器按自己的 pitch 计划输出 yaw 力矩。
+        result.torque_limit[2] = 1.0e-6;
+        result.angle_weights[2] = 0.0;
+        result.velocity_weights[2] = 0.0;
+        result.torque_weights[2] = 0.0;
+        result.torque_rate_weights[2] = 0.0;
+        result.limit_weights[2] = 0.0;
+    }
     return result;
 }
 
@@ -298,8 +310,16 @@ struct TcrgUiMpcWorker {
     NotchBank measurement_angle_notches;
     NotchBank measurement_velocity_notches;
     NotchBank torque_notches;
+    // pitch 轴独立预览控制器；PITCH_DEDICATED 非零时使用
+    tcrg::pitch::PitchController pitch_controller;
     // 最近写入的最终指令（含陷波与限幅）；Smith 延迟补偿与预测轨迹同步使用
     std::deque<std::array<double, 3>> command_history;
+    // pitch 独立控制器实际施加的最终 pitch 指令历史（含初始静态/回读力矩），供其 KF/Smith 使用
+    std::deque<double> pitch_applied_history;
+    // pitch 独立控制器的参考目标整形状态：加速度受限，避免目标切换时的阶跃速度激励模态
+    double pitch_reference_angle = 0.0;
+    double pitch_reference_velocity = 0.0;
+    bool pitch_reference_initialized = false;
     std::vector<int> prediction_steps;
 };
 
@@ -396,6 +416,20 @@ bool handle_reset(TcrgUiMpcWorker* worker, const TcrgRobotObservation& observati
     for (int index = 0; index < 8; ++index) {
         worker->command_history.push_back({0.0, 0.0, 0.0});
     }
+    worker->pitch_controller.reset(
+        std::array<double, 3>{observation.angle[0], observation.angle[2], observation.angle[3]},
+        std::array<double, 3>{observation.velocity[0], observation.velocity[2],
+                              observation.velocity[3]},
+        current[2]);
+    // 启动/复位时把当前实际回读 pitch 力矩作为初始指令历史，避免 Smith 按零力矩预测造成首拍冲击
+    worker->pitch_applied_history.clear();
+    const double pitch_seed = std::isfinite(observation.torque[3]) ? observation.torque[3] : 0.0;
+    for (int index = 0; index < 8; ++index) {
+        worker->pitch_applied_history.push_back(pitch_seed);
+    }
+    worker->pitch_reference_angle = current[2];
+    worker->pitch_reference_velocity = 0.0;
+    worker->pitch_reference_initialized = true;
     tcrg_roll_locked_mpc_reset(worker->solver);
     if (!seed_static_torque(worker, observation)) {
         return false;
@@ -708,8 +742,70 @@ void control_loop(TcrgUiMpcWorker* worker) {
                     target[static_cast<std::size_t>(joint)];
             }
         }
+        const bool pitch_active = worker->config.pitch_dedicated != 0;
+        tcrg::pitch::PitchStepResult pitch_step{};
+        if (pitch_active) {
+            // pitch 目标整形：raw target 仍由界面推进，控制器参考以加速度上限逼近 raw target。
+            // 目标切换时参考速度连续，降低 5-6 Hz 模态激励；保持阶段参考与 raw target 重合。
+            constexpr double kReferenceAcceleration = 30.0;
+            if (!worker->pitch_reference_initialized) {
+                worker->pitch_reference_angle = target[2];
+                worker->pitch_reference_velocity = 0.0;
+                worker->pitch_reference_initialized = true;
+            }
+            double reference_angle = worker->pitch_reference_angle;
+            double reference_velocity = worker->pitch_reference_velocity;
+            const double error = target[2] - reference_angle;
+            double desired_velocity = 0.0;
+            if (std::fabs(error) > 1.0e-12) {
+                const double speed = std::sqrt(std::max(
+                    0.0, 2.0 * kReferenceAcceleration * std::fabs(error)));
+                desired_velocity = std::copysign(
+                    std::min(worker->config.target_rate, speed), error);
+            }
+            const double acceleration = clamp_value(
+                desired_velocity - reference_velocity,
+                -kReferenceAcceleration * dt, kReferenceAcceleration * dt);
+            reference_velocity = clamp_value(
+                reference_velocity + acceleration,
+                -worker->config.target_rate, worker->config.target_rate);
+            if (std::fabs(reference_velocity * dt) >= std::fabs(error) &&
+                error * reference_velocity > 0.0) {
+                reference_angle = target[2];
+                reference_velocity = 0.0;
+            } else {
+                reference_angle += reference_velocity * dt;
+            }
+            reference_angle = clamp_value(reference_angle, worker->config.target_lower[2],
+                                          worker->config.target_upper[2]);
+            worker->pitch_reference_angle = reference_angle;
+            worker->pitch_reference_velocity = reference_velocity;
+            std::array<double, 8> applied_pitch_history{};
+            const int history_size = static_cast<int>(worker->pitch_applied_history.size());
+            for (int index = 0; index < 8; ++index) {
+                const int source =
+                    history_size >= 8 ? history_size - 8 + index : (history_size > 0 ? 0 : -1);
+                applied_pitch_history[static_cast<std::size_t>(index)] =
+                    source >= 0 ? worker->pitch_applied_history[static_cast<std::size_t>(source)]
+                                : 0.0;
+            }
+            pitch_step = worker->pitch_controller.step(
+                control_angle.data(), control_velocity.data(), reference_angle,
+                static_cast<double>(worker->directions[2].load()), dt,
+                applied_pitch_history.data(), 8, nullptr);
+            if (pitch_step.protection) {
+                worker_error(worker, "pitch 控制器角速度保护触发");
+                write_zero_torque(worker);
+                break;
+            }
+        }
+        // pitch 独立控制时，三自由度求解器只优化 yaw 两轴；pitch 控制器输出与 3D 观测器
+        // 扰动估计合并为已知输入 offset。求解器 pitch 权重为 0、力矩上限极小，返回的 pitch
+        // 力矩没有意义，由下面覆盖为 pitch 控制器输出。
+        const double pitch_offset =
+            pitch_active ? pitch_step.torque + worker->disturbance[2] : worker->disturbance[2];
         const double torque_offset[3] = {worker->disturbance[0], worker->disturbance[1],
-                                         worker->disturbance[2]};
+                                         pitch_offset};
         double torque3[3] = {0.0, 0.0, 0.0};
         TcrgMpcInfo info{};
         if (tcrg_roll_locked_mpc_solve_offset(worker->solver, &terrain, &base, &mpc_initial,
@@ -719,6 +815,9 @@ void control_loop(TcrgUiMpcWorker* worker) {
             write_zero_torque(worker);
             break;
         }
+        if (pitch_active) {
+            torque3[2] = pitch_step.torque;
+        }
         for (int index = 0; index < 3; ++index) {
             torque3[index] = clamp_value(torque3[index], -worker->config.torque_limit[index],
                                          worker->config.torque_limit[index]);
@@ -726,6 +825,10 @@ void control_loop(TcrgUiMpcWorker* worker) {
         {
             std::array<double, 3> value{torque3[0], torque3[1], torque3[2]};
             value = worker->torque_notches.step(value);
+            if (pitch_active) {
+                // pitch 独立控制器输出不再经过全局 5.5/10.7 Hz 陷波，仅 yaw 两轴保留陷波
+                value[2] = torque3[2];
+            }
             for (int index = 0; index < 3; ++index) {
                 torque3[index] = clamp_value(value[static_cast<std::size_t>(index)],
                                              -worker->config.torque_limit[index],
@@ -782,6 +885,10 @@ void control_loop(TcrgUiMpcWorker* worker) {
                         effective[joint] = value + torque_offset[joint];
                     }
                 }
+                if (pitch_active && step <= pitch_step.prediction_length) {
+                    // pitch 轨迹由独立控制器的预览模型给出；这里用其预测指令驱动 yaw 耦合预测
+                    effective[2] = pitch_step.predicted_torque[step - 1];
+                }
                 TcrgRollLockedState next_state{};
                 if (tcrg_roll_locked_forward_step(
                         worker->context, &worker->model, worker->locked_angle, &terrain, &base,
@@ -799,6 +906,9 @@ void control_loop(TcrgUiMpcWorker* worker) {
                     predicted[next_prediction] = {predicted_state.angle[0],
                                                   predicted_state.angle[1],
                                                   predicted_state.angle[2]};
+                    if (pitch_active && step <= pitch_step.prediction_length) {
+                        predicted[next_prediction][2] = pitch_step.predicted_pitch[step - 1];
+                    }
                     ++next_prediction;
                 }
             }
@@ -839,6 +949,10 @@ void control_loop(TcrgUiMpcWorker* worker) {
         worker->command_history.push_back({torque3[0], torque3[1], torque3[2]});
         if (worker->command_history.size() > 8) {
             worker->command_history.pop_front();
+        }
+        worker->pitch_applied_history.push_back(torque3[2]);
+        if (worker->pitch_applied_history.size() > 8) {
+            worker->pitch_applied_history.pop_front();
         }
 
         const auto after = std::chrono::steady_clock::now();
@@ -960,6 +1074,21 @@ TcrgUiMpcWorker* tcrg_ui_mpc_worker_create(const TcrgModel* model,
         worker->observer_residual = {0.0, 0.0, 0.0};
         worker->have_previous_state = false;
         worker->base_motion_filter_initialized = false;
+        worker->pitch_controller.reset(
+            std::array<double, 3>{observation.angle[0], observation.angle[2],
+                                  observation.angle[3]},
+            std::array<double, 3>{observation.velocity[0], observation.velocity[2],
+                                  observation.velocity[3]},
+            initial_target[2]);
+        worker->pitch_applied_history.clear();
+        const double pitch_seed =
+            std::isfinite(observation.torque[3]) ? observation.torque[3] : 0.0;
+        for (int index = 0; index < 8; ++index) {
+            worker->pitch_applied_history.push_back(pitch_seed);
+        }
+        worker->pitch_reference_angle = initial_target[2];
+        worker->pitch_reference_velocity = 0.0;
+        worker->pitch_reference_initialized = true;
         if (!seed_static_torque(worker, observation)) {
             throw std::runtime_error(std::string("初始静态力矩初始化失败：") + tcrg_last_error());
         }

@@ -68,6 +68,7 @@ class UiMpcConfig(ctypes.Structure):
         ("notch_q", ctypes.c_double),
         ("notch_depth_db", ctypes.c_double),
         ("delay_compensation_steps", ctypes.c_int),
+        ("pitch_dedicated", ctypes.c_int),
     ]
 
 
@@ -169,6 +170,7 @@ def _config_struct() -> UiMpcConfig:
     config.notch_q = float(mpc_config.NOTCH_Q)
     config.notch_depth_db = float(mpc_config.NOTCH_DEPTH_DB)
     config.delay_compensation_steps = int(mpc_config.DELAY_COMPENSATION_STEPS)
+    config.pitch_dedicated = int(bool(mpc_config.PITCH_DEDICATED))
     return config
 
 

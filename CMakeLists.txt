@@ -95,6 +95,15 @@ if(GIMBAL_DYNAMICS_BUILD_TESTS)
     target_compile_options(roll_locked_mpc_check PRIVATE -Wall -Wextra)
     add_test(NAME roll_locked_mpc_check COMMAND roll_locked_mpc_check)
 
+    # pitch 独立预览控制器：只依赖 gimbal_control 头文件与实现，不依赖机器人 IPC
+    add_executable(pitch_controller_check
+        tests/pitch_controller_check.cpp
+        src/gimbal_control/pitch_controller.cpp)
+    target_include_directories(pitch_controller_check PRIVATE include)
+    target_compile_options(pitch_controller_check PRIVATE -Wall -Wextra)
+    add_test(NAME pitch_controller_check COMMAND pitch_controller_check)
+    set_tests_properties(pitch_controller_check PROPERTIES TIMEOUT 120)
+
     add_executable(concurrency_check tests/concurrency_check.cpp)
     target_link_libraries(concurrency_check PRIVATE gimbal_dynamics)
     target_compile_options(concurrency_check PRIVATE -Wall -Wextra)
@@ -145,7 +154,9 @@ if(GIMBAL_DYNAMICS_BUILD_ROBOT_IPC)
     target_compile_options(robot_ipc_c PRIVATE -Wall -Wextra)
     set_target_properties(robot_ipc_c PROPERTIES OUTPUT_NAME robot_ipc)
 
-    add_library(gimbal_control SHARED src/gimbal_control/ui_mpc_worker.cpp)
+    add_library(gimbal_control SHARED
+        src/gimbal_control/ui_mpc_worker.cpp
+        src/gimbal_control/pitch_controller.cpp)
     target_include_directories(gimbal_control PUBLIC include)
     target_link_libraries(gimbal_control PRIVATE gimbal_dynamics_c robot_ipc_c Threads::Threads)
     target_compile_options(gimbal_control PRIVATE -Wall -Wextra)

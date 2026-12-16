@@ -79,7 +79,7 @@ flowchart TD
 - 检查参数物理可行：质量为正；每个刚体的 3×3 惯量对称正定并满足三角不等式；由 $(m,h,I_o)$ 组装的 4×4 伪惯量矩阵半正定。
 - 关节安装偏置 o1..o4 由 CAD 或装配测量给出。辨识过程不更新安装偏置，装配与 CAD 的偏差会直接进入回归矩阵。
 - 阻尼初值 0.01 N·m·s/rad 只作为参考模型与物理修复的先验，最终值由辨识给出。
-- 运行 `./build_with_params.sh` 构建，再运行 `ctest --test-dir build --output-on-failure`（12 个离线校验）与 `python3 tests/roll_locked_identification_check.py`，确认库与 Python 绑定正常。
+- 运行 `./build_with_params.sh` 构建，再运行 `ctest --test-dir build --output-on-failure`（13 个离线校验）与 `python3 tests/roll_locked_identification_check.py`，确认库与 Python 绑定正常。
 
 ## 6 静态力矩检查
 
@@ -247,8 +247,8 @@ model = gd.make_model(raw[0:4], raw[4:16].reshape(4, 3), raw[16:40].reshape(4, 6
 - 三自由度 MPC：`tcrg_roll_locked_mpc_create` 按给定锁定角合并原始四自由度模型，支持代价权重、软限位、力矩上限、热启动、复位、常数输入扰动（`tcrg_roll_locked_mpc_solve_offset`，决策变量为施加力矩，预测使用 u+d）与冷启动初始力矩（`tcrg_roll_locked_mpc_set_previous_torque`）；`tcrg_roll_locked_mpc_solution` 读取解序列用于预测记录。界面 `--mode mpc` 的 C++ worker 使用首帧实测 roll 角作为锁定角并开启 IPC roll 固定；`LOCK_ANGLE` 供 Python 仿真控制器使用。`tcrg_mpc_*` 仍按四自由度模型预测，仅用于四自由度控制或对照实验。
 - 界面默认 MPC 的全部参数集中在 [python/mpc/ui_mpc_config.py](python/mpc/ui_mpc_config.py)：模型路径、惯量来源、锁定角、目标速度、控制步长、预测步数、迭代上限、收敛阈值、力矩上限、代价权重、目标限幅、软限位边距、扰动观测器（时间常数、泄漏时间常数、各轴限幅与每拍变化率限幅）、底盘 yaw 角速度与角加速度滤波时间常数与角速度保护阈值。控制器、目标生成与模型加载都只从该文件读取这些值。
 - 界面 MPC 默认使用辨识的质量、质心、安装偏置与阻尼，惯量取 CAD 先验；实车大角度释放试验表明辨识得到的 roll、小 yaw、pitch 惯量远大于 CAD，直接用于闭环预测会使 pitch 进入极限环。`--mpc-inertia identified` 可切回纯辨识惯量用于对照。
-- 三自由度 MPC 使用单一权重组：`ANGLE_WEIGHTS=(4.5,3.3,22.0)`、`VELOCITY_WEIGHTS=(0.08,0.08,0.17)`、`TORQUE_WEIGHTS=(0.02,0.02,0.01)`、`TORQUE_RATE_WEIGHTS=(1.2,1.1,1.2)`，覆盖全部目标区间；`DISTURBANCE_TIME_CONSTANT=0.12`。目标在预测区间内保持当前目标常值，目标移动仍按 `TARGET_RATE` 在每个控制周期推进。
-- 结构模态陷波：实测 pitch 约 5.5 Hz、小 yaw/大 yaw 约 10.7 Hz 存在轻阻尼模态。worker 与 Python 控制器在 MPC 输出后对三轴分别串联 5.5 Hz 与 10.7 Hz 二阶陷波（Q=8、-15 dB），再按 `TORQUE_LIMIT` 限幅；测量值保持原始，测量陷波关闭。求解后的预测轨迹按同一陷波与限幅处理。复现与边界见 `research/control/FLEX_REPORT.md`。
+- 三自由度 MPC 使用单一权重组：`ANGLE_WEIGHTS=(12.0,9.0,22.0)`、`VELOCITY_WEIGHTS=(0.08,0.08,0.17)`、`TORQUE_WEIGHTS=(0.02,0.02,0.01)`、`TORQUE_RATE_WEIGHTS=(0.3,1.0,1.2)`，`DISTURBANCE_TIME_CONSTANT=0.12`；`PITCH_DEDICATED=True` 时该 3DOF MPC 只优化 yaw 两轴：pitch 权重为 0、pitch 力矩上限 1e-6，pitch 控制器输出加 3D pitch 扰动作为已知 offset，求解器的 pitch 力矩被覆盖；yaw 两轴仍使用该求解器、权重与目标常值预测。`u_mpc_pitch` 的覆盖与总能力见“Pitch 轴独立预览控制器”。
+- 结构模态陷波：实测 pitch 约 5.5 Hz、小 yaw/大 yaw 约 10.7 Hz 存在轻阻尼模态。当前生产对 yaw 两轴在 MPC 输出后串联 5.5 Hz 与 10.7 Hz 二阶陷波（Q=8、-15 dB）再限幅；pitch 输出跳过全局陷波，由独立 pitch 控制器的模态状态反馈、重力/库仑前馈、预览 LQR 与自身 KF 抑制，内部 notch 关闭。Pitch 目标参考采用加速度上限 `30 rad/s²` 的整形，目标切换时 3–8 Hz 速度 RMS 降低 51%；yaw 目标切换由 yaw-only 求解器避免 pitch 计划耦合。测量值保持原始，测量陷波关闭。pitch 全局陷波在 4.8 Hz 强推压下会失稳，因此不用于 pitch。复现与边界见 `research/pitch/bench/REPORT.md`、`research/pitch/switch/REPORT.md`、`research/pitch/yaw/REPORT.md`。
 - Smith 延迟补偿：实车 MCU 回读滞后指令一拍；`DELAY_COMPENSATION_STEPS=1` 时，worker 保存最近 8 拍最终指令，用最近 D 拍指令加 `d_hat` 从当前测量状态前向预测 D 拍，作为 MPC 初始状态，再输出求解器第一拍指令。观测器、目标预测、热启动与权重保持不变；复位清空指令队列。两拍延迟时按实测延迟改 D，失配 ±1 拍仍稳定但会损失响应速度。
 - 去除固定 pitch 力矩偏置、积分项与高低目标权重切换。稳态误差由模型内的常数输入扰动状态 d 补偿：观测器用上一拍实际写入的施加力矩与上一状态做一步前向，比较当前速度得到残差，经逆动力学映射为力矩残差后按 `DISTURBANCE_TIME_CONSTANT=0.12 s` 一阶滤波并限幅；求解器在预测与代价中使用有效力矩 u+d，输出仍为施加力矩 u 并受 `TORQUE_LIMIT` 限幅。上一拍写入指令避开 MCU 回读的额外帧延迟。
 - 观测器带泄漏时间常数 `DISTURBANCE_LEAK_TIME_CONSTANT=3.0 s`：静摩擦下常值扰动在静止时不可观，泄漏把扰动估计缓慢拉向 0，避免其累积到静摩擦边界后产生缓慢粘滑极限环。实测 12 s 保持段 pitch 稳态误差约 0.4 mrad、大 yaw 约 1.9 mrad、小 yaw 约 0.5 mrad。
@@ -258,13 +258,13 @@ model = gd.make_model(raw[0:4], raw[4:16].reshape(4, 3), raw[16:40].reshape(4, 6
 - 状态输入取 `observation.angle`、`velocity`、`slope_angle`、`slope_direction`、`base_yaw`、`base_yaw_rate`、`base_yaw_acceleration`；底盘 yaw 角速度与角加速度使用滤波后的值。`base_acceleration` 目前由 [robot_ipc.h:27](include/robot_ipc/robot_ipc.h#L27) 置零，底盘线加速度可用之前不进入模型。
 - 控制周期 10 ms，`REFINEMENT=1`，`HORIZON=20`，`MAX_ITER=12`。实车 worker 按绝对时刻定时，无 GUI 与 GUI 服务测试的控制周期均值均为 10.0 ms，90% 分位 10.0 ms，求解约 4.6 ms。
 - 本车的 roll 锁定是交付状态，控制器不输出 roll 力矩；worker 在创建时用首帧实测 roll 角调用 `tcrg_robot_ipc_set_roll_lock` 开启 IPC roll 固定，`set_roll_lock` 开启的 IPC 屏蔽在写入前把 roll 分量置零。实测 roll 约 0.024 rad。
-- 实车脉冲模态采集显示小 yaw 约 9.6-11 Hz、pitch 约 5.3-6.6 Hz 的轻阻尼结构模态，pitch 脉冲会激起明显的小 yaw 振荡。两频点复留数接近秩 2，观测角含 PoseTracker 一致性吸收，4 状态输出型模型留出残差比约 0.78-0.79，当前没有把模态状态加入三自由度预测器；控制器采用仅力矩陷波、实车调参权重（pitch 角度 22、Td=0.12）与 Smith 延迟补偿，主动模态阻尼与状态增广不启用。模态建模、质量耦合柔性 bench 与实车验证边界见 [HANDOVER.md](HANDOVER.md) 的“结构柔性模态建模与控制”一节以及 `research/flex/REPORT.md`、`research/control/FLEX_REPORT.md`、`research/bench/FLEX_REPORT.md`。
+- 实车脉冲模态采集显示小 yaw 约 9.6-11 Hz、pitch 约 5.3-6.6 Hz 的轻阻尼结构模态，pitch 脉冲会激起明显的小 yaw 振荡。两频点复留数接近秩 2，观测角含 PoseTracker 一致性吸收，三自由度预测器没有加入模态状态；最终生产把 pitch 轴拆为独立预览控制器：实车辨识 pitch 模型（J=0.01978、f≈5.8 Hz、ζ≈0.035、D=0.14、库仑 0.12、静摩擦 0.20，2 模态辨识保留小 yaw 10.4 Hz），控制器采用单 pitch 模态 KF、preview LQR、重力/库仑前馈、模态反馈与加速度受限目标参考（`PITCH_DEDICATED=True`，参数冻结在 `include/gimbal_control/pitch_params.hpp`），yaw 两轴由 yaw-only 3DOF MPC 控制，Yaw 权重 (12,9,22)/速率权重 (0.3,1.0,1.2)、Smith 延迟补偿；实际 pitch 指令回写 3DOF 观测器/Smith。实车目标切换大 yaw 0.45～0.56 s、小 yaw 0.79～0.82 s，小 yaw 保持无 1 Hz 振荡；pitch 切换 3–8 Hz 抖动降低 51%。模态建模与实车边界见 [HANDOVER.md](HANDOVER.md) 的“Pitch 轴独立预览控制器”一节以及 `research/pitch/model/REPORT.md`、`research/pitch/control/REPORT.md`、`research/pitch/bench/REPORT.md`、`research/pitch/yaw/REPORT.md`、`research/pitch/switch/REPORT.md`。
 
 ## 12 实车验收
 
 - 静态：roll 锁定后三个关节在若干姿态下保持，位置漂移与力矩在预期范围。
 - 跟踪：阶跃与多正弦目标，幅值覆盖常用工作范围，检查超调、稳态误差与力矩饱和。
-- 扰动：手动对头部施加小扰动，控制器能够回稳且不进入持续振荡；高位目标下重复推压后检查 pitch 5.5-6.6 Hz、小 yaw/大 yaw 10-11 Hz 带内幅值不持续增长，pitch 速度留出保护余量。当前实车安全测试包络为 `2.2 N·m`、`0.2 s`：高位 2.2 N·m 脉冲已稳定；2.5 N·m 会触发 8 rad/s 保护并写零力矩。
+- 扰动：手动对头部施加小扰动，控制器能够回稳且不进入持续振荡；高位目标下重复推压后检查 pitch 5-6.5 Hz、小 yaw/大 yaw 9.5-12.5 Hz 带内幅值不持续增长，pitch 速度留出保护余量。Pitch 独立控制器实车安全包络：小 yaw 接近 0 时重复/交替脉冲 `≤2.2 N·m、0.2 s`，单脉冲 `≤2.5 N·m`，低位 5 Hz 推压 `≤2.5 N·m`；2.5 N·m 交替三脉冲会触发 8 rad/s 保护。小 yaw 偏离 0 约 0.55 rad 时 2.0 N·m 三脉冲最大 pitch 速度 7.64 rad/s，该姿态脉冲建议 ≤1.5 N·m 或先回中；旧 3DOF 同条件触发保护。小 yaw 外部 5 Hz 2.0 N·m 持续推压在 bench 触发保护，建议 ≤1.5 N·m；手动物理推压保持在该范围。
 - 延迟与结构模态：确认实车力矩延迟拍数并设置 `DELAY_COMPENSATION_STEPS`；对比 `real_clean_test.py --mode flex_sequence` 的 1.5 N·m 与 2.0 N·m 结果，记录最大速度、末段误差、保护与持续振荡。
 - 限位：目标接近软限位时提前减速，不触发机械限位。
 - 长时运行：连续运行 10 min，检查温度、通信超时与参数漂移。

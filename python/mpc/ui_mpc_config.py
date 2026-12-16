@@ -13,6 +13,10 @@ DISTURBANCE_LEAK_TIME_CONSTANT、各轴限幅 DISTURBANCE_LIMIT），预测模�
 预测与观测器保持三自由度刚性模型；实车脉冲与失败 trace 辨识出的两阶结构柔性模态由 NOTCH_* 参数
 描述的力矩指令陷波抑制，模态模型与拟合质量见 research/flex/REPORT.md。实车力矩执行延迟由
 DELAY_COMPENSATION_STEPS 设定的 Smith 预测补偿，控制链路的预测日志同步按已排队指令处理。
+PITCH_DEDICATED 开启时 pitch 轴由独立预览控制器输出（参数冻结在 include/gimbal_control/pitch_params.hpp），
+yaw 两轴仍由三自由度 MPC 输出，pitch 输出不经过全局 5.5/10.7 Hz 陷波；求解器只优化 yaw 两轴，pitch 实际
+控制力矩与 3D 观测器 pitch 扰动作为已知 offset 进入预测。worker 在 pitch 目标前增加 30 rad/s² 加速度上限的
+参考整形，目标切换时抑制 5-6 Hz 结构模态激励。
 大 yaw 为连续旋转关节，控制器与 worker 在控制前把大 yaw 观测角归一到 [-π, π)，目标初始化使用同一
 等价角，避免编码器转角在 ±2π 外时目标被钳位到 +π 导致启动大幅转动。
 """
@@ -42,10 +46,12 @@ TORQUE_LIMIT = (6.561, 2.000, 3.992)
 
 # 实车调参（2026-12-16）：pitch 角度权重 22 与 Td=0.12 使目标循环 0.83~0.91 s 收敛，
 # 高位 2.2 N·m 脉冲稳定；2.5 N·m、0.2 s 脉冲会触发 8 rad/s 保护。
-ANGLE_WEIGHTS = (4.5, 3.3, 22.0)
+# 3DOF 权重：PITCH_DEDICATED 开启时 pitch 权重不参与求解；yaw 权重按 yaw-only 实车调参，
+# 大 yaw 角度 12、速率 0.3；小 yaw 角度 9、速率 1.0（降低小 yaw 速率会引入 1 Hz 低频振荡）。
+ANGLE_WEIGHTS = (12.0, 9.0, 22.0)
 VELOCITY_WEIGHTS = (0.08, 0.08, 0.17)
 TORQUE_WEIGHTS = (0.02, 0.02, 0.01)
-TORQUE_RATE_WEIGHTS = (1.2, 1.1, 1.2)
+TORQUE_RATE_WEIGHTS = (0.3, 1.0, 1.2)
 LIMIT_WEIGHTS = (0.0, 200.0, 200.0)
 
 TARGET_BOUNDS = (
@@ -84,3 +90,7 @@ NOTCH_ON_TORQUE = True
 # 使求解器第一拍力矩作用时刻与真实执行时刻一致。实车 MCU 回读严格滞后指令 1 拍，脉冲响应起振
 # 约 1 至 1.5 拍，取 1；±1 拍失配仍稳定，主要损失响应速度。0 表示关闭。
 DELAY_COMPENSATION_STEPS = 1
+
+# pitch 轴独立预览控制器：pitch 力矩由独立控制器输出，yaw 两轴仍由三自由度 MPC 输出；
+# pitch 指令不经过三轴全局陷波，yaw 陷波保持不变
+PITCH_DEDICATED = True

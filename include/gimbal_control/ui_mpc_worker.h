@@ -56,6 +56,9 @@ typedef struct TcrgUiMpcConfig {
     double notch_depth_db;
     // Smith 型力矩延迟补偿：用最近写入且仍在链路中的 D 拍力矩加 d_hat 将 MPC 初始状态前向预测 D 拍
     int delay_compensation_steps;
+    // pitch 轴独立预览控制器：非零时 pitch 力矩由独立控制器输出，yaw 两轴仍由三自由度 MPC 输出；
+    // pitch 指令不经过三轴全局陷波，yaw 陷波保持不变
+    int pitch_dedicated;
 } TcrgUiMpcConfig;
 
 typedef struct TcrgUiMpcSnapshot {
