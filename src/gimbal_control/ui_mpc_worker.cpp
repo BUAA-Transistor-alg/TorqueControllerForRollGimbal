@@ -745,9 +745,10 @@ void control_loop(TcrgUiMpcWorker* worker) {
         const bool pitch_active = worker->config.pitch_dedicated != 0;
         tcrg::pitch::PitchStepResult pitch_step{};
         if (pitch_active) {
-            // pitch 目标整形：raw target 仍由界面推进，控制器参考以加速度上限逼近 raw target。
-            // 目标切换时参考速度连续，降低 5-6 Hz 模态激励；保持阶段参考与 raw target 重合。
-            constexpr double kReferenceAcceleration = 30.0;
+            // pitch 目标整形：raw target 仍由界面推进，控制器参考以 a_max/v_max 受限速度逼近 raw target。
+            // 参考速度连续，预览方向也取参考速度方向；保持阶段参考与 raw target 重合。
+            constexpr double kReferenceAcceleration = 15.0;
+            constexpr double kReferenceVelocity = 2.0;
             if (!worker->pitch_reference_initialized) {
                 worker->pitch_reference_angle = target[2];
                 worker->pitch_reference_velocity = 0.0;
@@ -761,14 +762,14 @@ void control_loop(TcrgUiMpcWorker* worker) {
                 const double speed = std::sqrt(std::max(
                     0.0, 2.0 * kReferenceAcceleration * std::fabs(error)));
                 desired_velocity = std::copysign(
-                    std::min(worker->config.target_rate, speed), error);
+                    std::min(kReferenceVelocity, speed), error);
             }
             const double acceleration = clamp_value(
                 desired_velocity - reference_velocity,
                 -kReferenceAcceleration * dt, kReferenceAcceleration * dt);
             reference_velocity = clamp_value(
                 reference_velocity + acceleration,
-                -worker->config.target_rate, worker->config.target_rate);
+                -kReferenceVelocity, kReferenceVelocity);
             if (std::fabs(reference_velocity * dt) >= std::fabs(error) &&
                 error * reference_velocity > 0.0) {
                 reference_angle = target[2];
@@ -789,10 +790,15 @@ void control_loop(TcrgUiMpcWorker* worker) {
                     source >= 0 ? worker->pitch_applied_history[static_cast<std::size_t>(source)]
                                 : 0.0;
             }
+            // 预览方向按整形参考速度给出；直接使用 raw 方向会在用户快速反向切换时
+            // 让 LQR 预览目标在 5-8 Hz 反复翻转，激励结构模态与力矩饱和。
+            const double reference_direction =
+                worker->config.target_rate > 0.0
+                    ? clamp_value(reference_velocity / worker->config.target_rate, -1.0, 1.0)
+                    : 0.0;
             pitch_step = worker->pitch_controller.step(
                 control_angle.data(), control_velocity.data(), reference_angle,
-                static_cast<double>(worker->directions[2].load()), dt,
-                applied_pitch_history.data(), 8, nullptr);
+                reference_direction, dt, applied_pitch_history.data(), 8, nullptr);
             if (pitch_step.protection) {
                 worker_error(worker, "pitch 控制器角速度保护触发");
                 write_zero_torque(worker);

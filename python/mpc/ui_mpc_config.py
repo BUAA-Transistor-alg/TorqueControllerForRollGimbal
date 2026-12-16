@@ -15,8 +15,8 @@ DISTURBANCE_LEAK_TIME_CONSTANT、各轴限幅 DISTURBANCE_LIMIT），预测模�
 DELAY_COMPENSATION_STEPS 设定的 Smith 预测补偿，控制链路的预测日志同步按已排队指令处理。
 PITCH_DEDICATED 开启时 pitch 轴由独立预览控制器输出（参数冻结在 include/gimbal_control/pitch_params.hpp），
 yaw 两轴仍由三自由度 MPC 输出，pitch 输出不经过全局 5.5/10.7 Hz 陷波；求解器只优化 yaw 两轴，pitch 实际
-控制力矩与 3D 观测器 pitch 扰动作为已知 offset 进入预测。worker 在 pitch 目标前增加 30 rad/s² 加速度上限的
-参考整形，目标切换时抑制 5-6 Hz 结构模态激励。
+控制力矩与 3D 观测器 pitch 扰动作为已知 offset 进入预测。worker 在 pitch 目标前增加 a_max=15 rad/s²、v_max=2.0 rad/s 参考整形，预览方向
+跟随整形参考速度，用户快速来回切换时避免 LQR 预览目标在 5-8 Hz 翻转。
 大 yaw 为连续旋转关节，控制器与 worker 在控制前把大 yaw 观测角归一到 [-π, π)，目标初始化使用同一
 等价角，避免编码器转角在 ±2π 外时目标被钳位到 +π 导致启动大幅转动。
 """
