@@ -2,6 +2,8 @@ build/
 build-*/
 __pycache__/
 *.pyc
-data/
+# data/ 只跟踪 MPC 模型参数，其余运行产物忽略
+data/*
+!data/roll_locked_model_real.npz
 artifacts/
 research/

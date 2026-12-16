@@ -9,6 +9,7 @@
 - `include/device_ipc`、`src/device_ipc`：现场设备 IPC 桥接，读取现场设备快照并写入四轴纯力矩，包含底盘姿态滤波与 roll 力矩屏蔽。
 - `vendor/BirdCamLink`：相机平台通信库，包含 MCU / IMU 串口协议、共享内存 IPC 服务端与客户端、pitch 标定工具与 `auto_launch` 自启动看门狗。
 - `python`：仿真环境 `GimbalEnv`、现场设备环境 `FieldGimbalEnv`、IPC 绑定、MPC 配置与控制器、数据采集、参数辨识、强化学习策略与物理仿真可视化界面。
+- `data/roll_locked_model_real.npz`：最后一版三自由度 MPC 使用的 56 维辨识模型参数，包含质量、质心、安装偏置、阻尼与辨识惯量；默认 MPC 惯量取 CAD 先验。
 - `tests`：C、C++ 与 Python 校验程序。
 
 ## 构建
@@ -29,7 +30,7 @@ C 与 C++ 校验由 CTest 运行：
 ctest --test-dir build --output-on-failure
 ```
 
-Python 校验程序位于 `tests` 目录，每个文件可以独立运行。运行前先完成上一节的构建；部分校验还需要 `data/` 下的辨识模型，数据目录不纳入版本库，需要自行准备。例如：
+Python 校验程序位于 `tests` 目录，每个文件可以独立运行。运行前先完成上一节的构建；MPC 模型参数已随仓库提供在 `data/roll_locked_model_real.npz`，其余 `data/` 运行产物不纳入版本库。例如：
 
 ```bash
 python3 tests/device_ipc_python_check.py
