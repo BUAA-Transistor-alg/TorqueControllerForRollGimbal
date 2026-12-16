@@ -8,10 +8,10 @@ LIMIT_MARGIN，上界取目标上界加 LIMIT_MARGIN。控制器使用单一权�
 DISTURBANCE_LEAK_TIME_CONSTANT、各轴限幅 DISTURBANCE_LIMIT），预测模型使用有效力矩 u+d，
 使预测轨迹与真实轨迹一致并把稳态误差压到毫弧度量级；泄漏项避免静摩擦下扰动估计持续累积后
 出现缓慢粘滑极限环。底盘 yaw 角速度与角加速度经 BASE_MOTION_TIME_CONSTANT 一阶低通滤波后
-作为模型输入，抑制角加速度数值差分噪声对求解与预测的干扰。实车 worker 以首帧观测的 roll 角
+作为模型输入，抑制角加速度数值差分噪声对求解与预测的干扰。现场设备 worker 以首帧观测的 roll 角
 作为 LOCK_ANGLE 并开启 IPC roll 固定模式；LOCK_ANGLE 供仿真与 Python 控制器使用。
-预测与观测器保持三自由度刚性模型；实车脉冲与失败 trace 辨识出的两阶结构柔性模态由 NOTCH_* 参数
-描述的力矩指令陷波抑制，模态模型与拟合质量见 research/flex/REPORT.md。实车力矩执行延迟由
+预测与观测器保持三自由度刚性模型；现场设备脉冲与失败 trace 辨识出的两阶结构柔性模态由 NOTCH_* 参数
+描述的力矩指令陷波抑制，模态模型与拟合质量见 research/flex/REPORT.md。现场设备力矩执行延迟由
 DELAY_COMPENSATION_STEPS 设定的 Smith 预测补偿，控制链路的预测日志同步按已排队指令处理。
 PITCH_DEDICATED 开启时 pitch 轴由独立预览控制器输出（参数冻结在 include/gimbal_control/pitch_params.hpp），
 yaw 两轴仍由三自由度 MPC 输出，pitch 输出不经过全局 5.5/10.7 Hz 陷波；求解器只优化 yaw 两轴，pitch 实际
@@ -31,7 +31,7 @@ INERTIA_SOURCE = "cad"
 LOCK_ANGLE = 0.0
 
 TARGET_RATE = 3.0
-# 控制周期 10 ms；实车求解耗时在 REFINEMENT=1 时约 4.6 ms，留出 100 Hz 定时裕量。
+# 控制周期 10 ms；现场设备求解耗时在 REFINEMENT=1 时约 4.6 ms，留出 100 Hz 定时裕量。
 CONTROL_DT = 0.01
 # GUI 主线程渲染会让 Python 控制线程的实际间隔多出约 0.8 ms；真实后端按此节拍补偿。
 REAL_PACE_DT = 0.0092
@@ -44,9 +44,9 @@ TOLERANCE = 1e-4
 
 TORQUE_LIMIT = (6.561, 2.000, 3.992)
 
-# 实车调参（2026-12-16）：pitch 角度权重 22 与 Td=0.12 使目标循环 0.83~0.91 s 收敛，
+# 现场设备调参（2026-12-16）：pitch 角度权重 22 与 Td=0.12 使目标循环 0.83~0.91 s 收敛，
 # 高位 2.2 N·m 脉冲稳定；2.5 N·m、0.2 s 脉冲会触发 8 rad/s 保护。
-# 3DOF 权重：PITCH_DEDICATED 开启时 pitch 权重不参与求解；yaw 权重按 yaw-only 实车调参，
+# 3DOF 权重：PITCH_DEDICATED 开启时 pitch 权重不参与求解；yaw 权重按 yaw-only 现场设备调参，
 # 大 yaw 角度 12、速率 0.3；小 yaw 角度 9、速率 1.0（降低小 yaw 速率会引入 1 Hz 低频振荡）。
 ANGLE_WEIGHTS = (12.0, 9.0, 22.0)
 VELOCITY_WEIGHTS = (0.08, 0.08, 0.17)
@@ -73,7 +73,7 @@ DISTURBANCE_LEAK_TIME_CONSTANT = 3.0
 BASE_MOTION_TIME_CONSTANT = 0.2
 ANGULAR_VELOCITY_LIMIT = 8.0
 
-# 结构模态陷波：实车模态脉冲与用户失败 trace 在 pitch 轴 5.5 Hz 附近、小 yaw/大 yaw 轴 10.7 Hz 附近
+# 结构模态陷波：现场设备模态脉冲与用户失败 trace 在 pitch 轴 5.5 Hz 附近、小 yaw/大 yaw 轴 10.7 Hz 附近
 # 出现轻阻尼振荡；用每轴串联的两个二阶陷波器抑制力矩指令在模态频段的激励。中心频率 5.5/10.7 Hz、
 # Q=8、深度 -15 dB 按 nominal、强耦合、频率偏移、一拍/两拍延迟与 Smith 预测的柔性 plant 仿真确定；
 # 深度有限值保证低频与高频段增益基本不变。测量陷波会给观测器与 MPC 引入额外相位并在合成刚体测试中
@@ -87,7 +87,7 @@ NOTCH_ON_MEASUREMENT = False
 NOTCH_ON_TORQUE = True
 
 # Smith 型力矩延迟补偿：MPC 初始状态沿最近写入且仍在执行链路中的 D 拍指令加 d_hat 前向预测 D 拍，
-# 使求解器第一拍力矩作用时刻与真实执行时刻一致。实车 MCU 回读严格滞后指令 1 拍，脉冲响应起振
+# 使求解器第一拍力矩作用时刻与真实执行时刻一致。现场设备 MCU 回读严格滞后指令 1 拍，脉冲响应起振
 # 约 1 至 1.5 拍，取 1；±1 拍失配仍稳定，主要损失响应速度。0 表示关闭。
 DELAY_COMPENSATION_STEPS = 1
 

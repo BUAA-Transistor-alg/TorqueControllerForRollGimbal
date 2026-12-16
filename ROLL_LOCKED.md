@@ -136,7 +136,7 @@ I_o12 = I_o1 + F I_o2 Fᵀ + m2 [(|o2|²) I₃ - o2 o2ᵀ] + 2 (o2·F h2) I₃ -
 
 锁定期间 roll 轴不需要激励序列，采集只驱动剩余三个关节；每段使用不同锁定角，让合并关系随角度变化。参考轨迹、PID 闭环（不含前馈）与限位重试策略与 `collect_rich_data.py` 一致。
 
-仿真采集按段随机锁定角；实车交付状态只有一个锁定角时全部段共用该值，使用 `python/acquisition/collect_roll_locked_real.py` 采集，字段与上面相同。
+仿真采集按段随机锁定角；现场设备交付状态只有一个锁定角时全部段共用该值，使用 `python/acquisition/collect_roll_locked_real.py` 采集，字段与上面相同。
 
 ```
 python3 python/acquisition/collect_roll_locked.py --segments 24 --seed 20261201
@@ -192,4 +192,4 @@ python3 python/roll_locked_convert.py roll-to-full --merged 合并.npz --referen
 - `lock_roll()`：记录当前 roll 实际角度作为锁定角；如果 roll 有角速度，按完全非弹性碰撞计算碰撞后的四维速度。用当前完整四自由度质量矩阵 $M$ 与 roll 方向 $e_2$ 求解
   $M(\dot q^{+}-\dot q^{-})=e_2\Lambda$，约束 $\dot q^{+}_2=0$，因此 $\dot q^{+}=\dot q^{-}-M^{-1}e_2\,\dot q^{-}_2/(M^{-1})_{22}$。这是带预设底盘时关节约束的广义动量冲量平衡：冲量沿 roll 轴，roll 相对速度归零，其余关节速度按完整质量矩阵耦合重新分配。
 - 锁定期间 `step()` 使用本文件的三自由度模型推进，roll 角固定、roll 速度为零；`unlock_roll()` 用当前三自由度状态还原四维状态（roll 角为锁定角、roll 速度为零）。
-- 可视化界面按 `l` 锁定/解锁；锁定后 roll 目标固定为锁定角，roll 按键被过滤，模式文字显示锁定状态。实机环境 `RealGimbalEnv` 的 `supports_roll_lock` 为 `False`，界面不提供该功能。
+- 可视化界面按 `l` 锁定/解锁；锁定后 roll 目标固定为锁定角，roll 按键被过滤，模式文字显示锁定状态。现场设备环境 `FieldGimbalEnv` 的 `supports_roll_lock` 为 `False`，界面不提供该功能。

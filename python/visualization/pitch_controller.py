@@ -1,7 +1,7 @@
 """Pitch 轴独立预览控制器（生产 Python 镜像，与 C++ include/gimbal_control/pitch_controller.h 同参数、同状态机）。
 
 依赖：仅 Python 标准库；参数与预计算矩阵已写入本文件，运行时不依赖 scipy/numpy。
-参数来源：research/pitch/control/params_real.json（2026-12-16 17:11 最终实车冻结版）与
+参数来源：research/pitch/control/params_real.json（2026-12-16 17:11 最终现场设备冻结版）与
 research/pitch/control/cpp_params.json：模型、LQR 权重、P_N、K_LIST、G_LIST、Q/R 保持 15:11 高增益冻结值；
 KF 采用 process_d=2e-5 对应稳态增益，KF_L 按 C++ 头文件 pitch_params.hpp 的 12 位有效数字冻结
 （与 C++ 逐位一致；cpp_params.json 与原型计算的 L 为全精度，差 <1e-8）；torque_rate_limit=8.0、
@@ -54,7 +54,7 @@ PROCESS_Q = 1e-12
 PROCESS_V = 2e-06
 PROCESS_DELTA = 1e-08
 PROCESS_DELTADOT = 2e-05
-# 最终实车冻结：process_d=2e-5（与 params_real.json/cpp_params.json/header 一致）
+# 最终现场设备冻结：process_d=2e-5（与 params_real.json/cpp_params.json/header 一致）
 PROCESS_D = 2e-05
 USE_VELOCITY_MEASUREMENT = True
 STEADY_STATE_GAIN = True
@@ -86,7 +86,7 @@ INTEGRAL_LIMIT = 0.12
 INTEGRAL_DECAY_TIME = 0.03
 INTEGRAL_TARGET_MOVING_RESET = True
 TORQUE_LIMIT = 3.992
-# 最终实车冻结：torque_rate_limit=8.0（在 torque_limit=3.992 下不构成约束）
+# 最终现场设备冻结：torque_rate_limit=8.0（在 torque_limit=3.992 下不构成约束）
 TORQUE_RATE_LIMIT = 8.0
 ANGULAR_VELOCITY_LIMIT = 8.0
 SOFT_VELOCITY_LIMIT = 0.0
@@ -166,7 +166,7 @@ G_LIST = (
     (0.017447580173488936, 3.4015481871091495, -0.0015333879774792627, -0.29604660640865227),
 )
 
-# 最终实车冻结：process_d=2e-5 对应的稳态 KF 增益（与 header kKfL 逐位一致，12 位有效数字；
+# 最终现场设备冻结：process_d=2e-5 对应的稳态 KF 增益（与 header kKfL 逐位一致，12 位有效数字；
 # cpp_params.json 与原型计算的 L 为全精度，单元素差 <5e-10）
 KF_L = (
     (0.81160235217, 0.00026686291023),

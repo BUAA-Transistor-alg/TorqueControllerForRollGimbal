@@ -1,6 +1,6 @@
-"""实车 MPC C++ 工作线程的界面适配层。
+"""现场设备 MPC C++ 工作线程的界面适配层。
 
-控制周期、实车读写、目标移动、roll 锁定、常数输入扰动估计、MPC、限幅与轨迹记录都在
+控制周期、现场设备读写、目标移动、roll 锁定、常数输入扰动估计、MPC、限幅与轨迹记录都在
 C++ 工作线程内完成。这里的 Python 代码只负责加载模型、传递按键方向、读取快照与
 把状态转换成界面使用的观测字典。
 """
@@ -181,7 +181,7 @@ class CppMpcWorker:
         self._config = _config_struct()
         self._worker = _lib.tcrg_ui_mpc_worker_create(
             ctypes.byref(model), ctypes.byref(self._config),
-            b"/s2c_serial_comm", ctypes.c_double(0.5),
+            b"/bcl_serial_comm", ctypes.c_double(0.5),
             None if log_path is None else str(log_path).encode("utf-8"))
         if not self._worker:
             message = _lib.tcrg_ui_mpc_worker_last_error(None)
@@ -250,7 +250,7 @@ class CppMpcService:
         self._boot.parent.mkdir(parents=True, exist_ok=True)
         self._boot.write_bytes(bytes(model) + bytes(self._config))
         self._process = subprocess.Popen([
-            _find_service(), self._shm.name, "/s2c_serial_comm", str(self._boot),
+            _find_service(), self._shm.name, "/bcl_serial_comm", str(self._boot),
             "" if log_path is None else str(log_path), "0.5"])
         try:
             deadline = time.monotonic() + 10.0
@@ -323,7 +323,7 @@ def observation_from_snapshot(snapshot: UiMpcSnapshot) -> dict:
 
 
 class CppMpcEnvironment:
-    """界面使用的实车环境：控制由 C++ 工作线程完成，这里只读取快照。"""
+    """界面使用的现场设备环境：控制由 C++ 工作线程完成，这里只读取快照。"""
 
     def __init__(self, model: gd.TcrgModel, log_path: Path | str | None = None,
                  service: bool = True):
@@ -348,7 +348,7 @@ class CppMpcEnvironment:
 
 
 class CppMpcController:
-    """实车界面的 MPC 控制器适配层；控制逻辑全部在 C++ 工作线程内。"""
+    """现场设备界面的 MPC 控制器适配层；控制逻辑全部在 C++ 工作线程内。"""
 
     def __init__(self, worker: CppMpcWorker):
         self.worker = worker

@@ -166,7 +166,7 @@ bool check_solver() {
     return true;
 }
 
-// 默认各轴力矩上限取实车通信子模组 McuDataPreprocessor 中四个力矩最大值的绝对值。
+// 默认各轴力矩上限取现场设备通信库 McuDataPreprocessor 中四个力矩最大值的绝对值。
 bool check_default_limits() {
     const mpc::ConfigT<double> config;
     const double expected[4] = {6.561, 6.640, 2.000, 3.992};

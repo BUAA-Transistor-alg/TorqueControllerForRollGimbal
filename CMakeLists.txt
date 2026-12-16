@@ -95,7 +95,7 @@ if(GIMBAL_DYNAMICS_BUILD_TESTS)
     target_compile_options(roll_locked_mpc_check PRIVATE -Wall -Wextra)
     add_test(NAME roll_locked_mpc_check COMMAND roll_locked_mpc_check)
 
-    # pitch 独立预览控制器：只依赖 gimbal_control 头文件与实现，不依赖机器人 IPC
+    # pitch 独立预览控制器：只依赖 gimbal_control 头文件与实现，不依赖设备 IPC
     add_executable(pitch_controller_check
         tests/pitch_controller_check.cpp
         src/gimbal_control/pitch_controller.cpp)
@@ -135,30 +135,30 @@ if(GIMBAL_DYNAMICS_BUILD_TESTS)
     set_tests_properties(roll_locked_c_api_check PROPERTIES TIMEOUT 120)
 endif()
 
-# 实车环境：由子模组 Sentry2Communicator 的 ipc_client 读写实车控制器
-option(GIMBAL_DYNAMICS_BUILD_ROBOT_IPC "构建实车 IPC 桥接库" ON)
-if(GIMBAL_DYNAMICS_BUILD_ROBOT_IPC)
-    set(SENTRY2_IPC_CLIENT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/sub_module/Sentry2Communicator/ipc_client")
-    if(NOT EXISTS "${SENTRY2_IPC_CLIENT_DIR}/CMakeLists.txt")
-        message(FATAL_ERROR "子模组 Sentry2Communicator 未初始化，请执行 git submodule update --init --recursive")
+# 现场设备环境：由 vendor/BirdCamLink 的 ipc_client 读写现场相机云台控制器
+option(GIMBAL_DYNAMICS_BUILD_DEVICE_IPC "构建现场设备 IPC 桥接库" ON)
+if(GIMBAL_DYNAMICS_BUILD_DEVICE_IPC)
+    set(BIRDCAM_LINK_IPC_CLIENT_DIR "${CMAKE_CURRENT_SOURCE_DIR}/vendor/BirdCamLink/ipc_client")
+    if(NOT EXISTS "${BIRDCAM_LINK_IPC_CLIENT_DIR}/CMakeLists.txt")
+        message(FATAL_ERROR "BirdCamLink 通信库缺失，请确认 vendor/BirdCamLink/ipc_client 完整")
     endif()
-    add_subdirectory("${SENTRY2_IPC_CLIENT_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/sentry2communicator_ipc_client")
+    add_subdirectory("${BIRDCAM_LINK_IPC_CLIENT_DIR}" "${CMAKE_CURRENT_BINARY_DIR}/birdcamlink_ipc_client")
 
-    add_library(robot_ipc_c SHARED
-        src/robot_ipc/c_api.cpp
-        src/robot_ipc/chassis_pose.cpp
-        src/robot_ipc/robot_client.cpp
-        src/robot_ipc/roll_torque.cpp)
-    target_include_directories(robot_ipc_c PUBLIC include)
-    target_link_libraries(robot_ipc_c PRIVATE ipc_client Threads::Threads)
-    target_compile_options(robot_ipc_c PRIVATE -Wall -Wextra)
-    set_target_properties(robot_ipc_c PROPERTIES OUTPUT_NAME robot_ipc)
+    add_library(device_ipc_c SHARED
+        src/device_ipc/c_api.cpp
+        src/device_ipc/chassis_pose.cpp
+        src/device_ipc/device_client.cpp
+        src/device_ipc/roll_torque.cpp)
+    target_include_directories(device_ipc_c PUBLIC include)
+    target_link_libraries(device_ipc_c PRIVATE ipc_client Threads::Threads)
+    target_compile_options(device_ipc_c PRIVATE -Wall -Wextra)
+    set_target_properties(device_ipc_c PROPERTIES OUTPUT_NAME device_ipc)
 
     add_library(gimbal_control SHARED
         src/gimbal_control/ui_mpc_worker.cpp
         src/gimbal_control/pitch_controller.cpp)
     target_include_directories(gimbal_control PUBLIC include)
-    target_link_libraries(gimbal_control PRIVATE gimbal_dynamics_c robot_ipc_c Threads::Threads)
+    target_link_libraries(gimbal_control PRIVATE gimbal_dynamics_c device_ipc_c Threads::Threads)
     target_compile_options(gimbal_control PRIVATE -Wall -Wextra)
     set_target_properties(gimbal_control PROPERTIES OUTPUT_NAME gimbal_control)
 
@@ -168,14 +168,14 @@ if(GIMBAL_DYNAMICS_BUILD_ROBOT_IPC)
     target_compile_options(gimbal_control_service PRIVATE -Wall -Wextra)
 
     if(GIMBAL_DYNAMICS_BUILD_TESTS)
-        add_executable(robot_pose_check tests/robot_pose_check.cpp src/robot_ipc/chassis_pose.cpp)
-        target_include_directories(robot_pose_check PRIVATE include)
-        target_compile_options(robot_pose_check PRIVATE -Wall -Wextra)
-        add_test(NAME robot_pose_check COMMAND robot_pose_check)
+        add_executable(device_pose_check tests/device_pose_check.cpp src/device_ipc/chassis_pose.cpp)
+        target_include_directories(device_pose_check PRIVATE include)
+        target_compile_options(device_pose_check PRIVATE -Wall -Wextra)
+        add_test(NAME device_pose_check COMMAND device_pose_check)
 
-        add_executable(robot_ipc_check tests/robot_ipc_check.cpp)
-        target_link_libraries(robot_ipc_check PRIVATE robot_ipc_c)
-        target_compile_options(robot_ipc_check PRIVATE -Wall -Wextra)
-        add_test(NAME robot_ipc_check COMMAND robot_ipc_check)
+        add_executable(device_ipc_check tests/device_ipc_check.cpp)
+        target_link_libraries(device_ipc_check PRIVATE device_ipc_c)
+        target_compile_options(device_ipc_check PRIVATE -Wall -Wextra)
+        add_test(NAME device_ipc_check COMMAND device_ipc_check)
     endif()
 endif()

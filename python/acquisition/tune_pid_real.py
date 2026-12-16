@@ -1,4 +1,4 @@
-"""实车 PID 逐轴阶跃整定。
+"""现场设备 PID 逐轴阶跃整定。
 
 对指定关节做一次阶跃：先在安全区间内保持，再给目标一个正（或负）向阶跃，
 记录保持阶段与测试阶段的角度、角速度、力矩与时间戳，打印稳态误差、超调、
@@ -30,7 +30,7 @@ import numpy as np
 import params
 from collect_roll_locked import JOINT_NAMES, JOINTS
 from gimbal_env import DT, JOINT_LIMITS
-from robot_ipc import Robot
+from device_ipc import Device
 
 SAFE_MARGIN = math.radians(5.0)
 COLUMN = {1: 0, 3: 1, 4: 2}
@@ -52,8 +52,8 @@ def joint_vector(frame, name: str) -> np.ndarray:
     return np.array([values[joint] for joint in JOINTS], dtype=float)
 
 
-def write_torque(robot: Robot, command: np.ndarray) -> None:
-    robot.write_torque([float(command[0]), 0.0, float(command[1]), float(command[2])])
+def write_torque(device: Device, command: np.ndarray) -> None:
+    device.write_torque([float(command[0]), 0.0, float(command[1]), float(command[2])])
 
 
 def pace(deadline: float) -> float:
@@ -136,7 +136,7 @@ def check_held(held: np.ndarray, target: np.ndarray, state: dict,
                  f"{gain_text(kp, ki, kd, integral_limit)}")
 
 
-def run_phase(robot: Robot, target: np.ndarray, record: dict, points: int,
+def run_phase(device: Device, target: np.ndarray, record: dict, points: int,
               kp: np.ndarray, ki: np.ndarray, kd: np.ndarray, integral_limit: float,
               frame, integral: np.ndarray, stage: str, state: dict):
     """按固定目标推进一个阶段，逐点检查小 yaw 与 pitch 的硬限位。
@@ -151,7 +151,7 @@ def run_phase(robot: Robot, target: np.ndarray, record: dict, points: int,
         violation = limit_violation(current)
         if violation is not None:
             column, joint, value, low, high = violation
-            write_torque(robot, np.zeros(3))
+            write_torque(device, np.zeros(3))
             record["q"][k] = current
             record["qdot"][k] = velocity
             record["tau"][k] = 0.0
@@ -169,7 +169,7 @@ def run_phase(robot: Robot, target: np.ndarray, record: dict, points: int,
         integral = np.clip(integral + error * DT, -integral_limit, integral_limit)
         command = np.clip(kp * error + ki * integral - kd * velocity,
                           -TORQUE_LIMIT, TORQUE_LIMIT)
-        write_torque(robot, command)
+        write_torque(device, command)
         record["q"][k] = current
         record["qdot"][k] = velocity
         record["tau"][k] = command
@@ -177,7 +177,7 @@ def run_phase(robot: Robot, target: np.ndarray, record: dict, points: int,
         record["count"] = k + 1
         record["integral"] = integral
         deadline = pace(deadline)
-        frame = robot.update()
+        frame = device.update()
     return frame, integral
 
 
@@ -228,7 +228,7 @@ def collect(arguments) -> None:
     ki[column] = arguments.ki
     kd[column] = arguments.kd
 
-    robot = Robot(arguments.shm_name, arguments.sample_timeout)
+    device = Device(arguments.shm_name, arguments.sample_timeout)
     state = {
         "hold": new_phase(arguments.hold_points),
         "test": new_phase(arguments.test_points),
@@ -240,10 +240,10 @@ def collect(arguments) -> None:
         "stage": STAGE_PREP,
     }
     try:
-        robot.write_torque(np.zeros(4))
-        robot.reset()
-        first = robot.update()
-        robot.set_roll_lock(float(first.angle[1]))
+        device.write_torque(np.zeros(4))
+        device.reset()
+        first = device.update()
+        device.set_roll_lock(float(first.angle[1]))
         start = joint_vector(first, "angle")
         target = np.array(start, copy=True)
         target[1] = 0.0
@@ -253,7 +253,7 @@ def collect(arguments) -> None:
         frame = first
         integral = np.zeros(3)
         frame, integral = run_phase(
-            robot, target, state["hold"], arguments.hold_points, kp, ki, kd,
+            device, target, state["hold"], arguments.hold_points, kp, ki, kd,
             arguments.integral_limit, frame, integral, STAGE_HOLD, state)
         held = joint_vector(frame, "angle")
         state["held"] = held
@@ -285,7 +285,7 @@ def collect(arguments) -> None:
                  f"{gain_text(kp, ki, kd, arguments.integral_limit)}")
         state["stage"] = STAGE_TEST
         frame, integral = run_phase(
-            robot, step_target, state["test"], arguments.test_points, kp, ki, kd,
+            device, step_target, state["test"], arguments.test_points, kp, ki, kd,
             arguments.integral_limit, frame, integral, STAGE_TEST, state)
 
         record = state["test"]
@@ -317,7 +317,7 @@ def collect(arguments) -> None:
               f"[{tau.min():.4f}, {tau.max():.4f}] N·m")
     finally:
         try:
-            robot.write_torque(np.zeros(4))
+            device.write_torque(np.zeros(4))
         finally:
             try:
                 if sys.exc_info()[0] is not None and state["failure"] == "无":
@@ -328,11 +328,11 @@ def collect(arguments) -> None:
                 else:
                     print(f"已保存到 {arguments.output}（失败阶段：{state['failure']}）")
             finally:
-                robot.close()
+                device.close()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="实车 PID 逐轴阶跃整定")
+    parser = argparse.ArgumentParser(description="现场设备 PID 逐轴阶跃整定")
     parser.add_argument("--joint", type=int, choices=(1, 3, 4), required=True)
     parser.add_argument("--kp", type=float, default=None)
     parser.add_argument("--ki", type=float, default=None)
@@ -341,7 +341,7 @@ def main() -> None:
     parser.add_argument("--step-deg", type=float, default=5.0)
     parser.add_argument("--hold-points", type=int, default=200)
     parser.add_argument("--test-points", type=int, default=300)
-    parser.add_argument("--shm-name", default="/s2c_serial_comm")
+    parser.add_argument("--shm-name", default="/bcl_serial_comm")
     parser.add_argument("--sample-timeout", type=float, default=0.5)
     parser.add_argument("--output", type=Path, default=Path("data/pid_tune_real.npz"))
     arguments = parser.parse_args()

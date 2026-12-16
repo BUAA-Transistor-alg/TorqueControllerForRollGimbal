@@ -134,7 +134,7 @@ def check_parameters():
         require_close(prod.NOTCH_FREQUENCIES[index], control["notch_frequencies"][index],
                       f"notch_frequencies[{index}]", 0.0)
     require(prod.INTEGRAL_ENABLE is False, "冻结参数要求 integral_enable=false")
-    # 最终实车冻结覆盖项（params_real/cpp_params 已同步）：delay=1、process_d=2e-5、rate_limit=8.0、积分/notch 关闭
+    # 最终现场设备冻结覆盖项（params_real/cpp_params 已同步）：delay=1、process_d=2e-5、rate_limit=8.0、积分/notch 关闭
     require(prod.DELAY_STEPS == 1, "最终冻结 delay_steps=1")
     require_close(prod.PROCESS_D, 2e-05, "最终冻结 process_d=2e-5", 1e-15)
     require_close(prod.TORQUE_RATE_LIMIT, 8.0, "最终冻结 torque_rate_limit=8.0", 1e-15)

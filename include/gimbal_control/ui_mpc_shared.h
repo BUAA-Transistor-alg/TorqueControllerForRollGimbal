@@ -1,6 +1,6 @@
 #pragma once
 
-// 实车 MPC 控制进程与界面进程共享的输入/快照布局。
+// 现场设备 MPC 控制进程与界面进程共享的输入/快照布局。
 // 界面只写目标方向、复位与停止请求；控制进程写快照。
 
 #include "gimbal_control/ui_mpc_worker.h"

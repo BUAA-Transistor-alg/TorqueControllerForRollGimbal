@@ -16,7 +16,7 @@ GimbalEnv；换成真实世界控制时实现同一个接口并在创建 Viewer 
   q/ESC   退出
 
 锁定 roll 轴后动力学切换到三自由度合并模型，roll 目标固定为锁定角且 roll 按键失效；
-解锁后 roll 目标保持锁定角，按键恢复控制。实机后端没有这个功能。
+解锁后 roll 目标保持锁定角，按键恢复控制。现场设备后端没有这个功能。
 
 PID 模式的目标位置限幅：大 yaw 取 ±π，其余三轴限制在硬限位内侧 0.07 rad；MPC 模式的目标限幅由
 mpc/ui_mpc_config.py 的 TARGET_BOUNDS 给出，roll 目标固定为锁定角。
@@ -27,10 +27,10 @@ mpc/ui_mpc_config.py 的 TARGET_BOUNDS 给出，roll 目标固定为锁定角。
 作为当前参考目标，其余 20 个元素作为未来 0.2 s 的预瞄目标，已压入的目标点数值不再变化；按训练时
 的 142 维观测布局输出归一化动作，再乘以标称电机力矩系数得到力矩。
 
-MPC 模式使用实车辨识模型（默认模型路径取 mpc/ui_mpc_config.py 的 MODEL_PATH，可通过 --mpc-model 指定），
+MPC 模式使用现场设备辨识模型（默认模型路径取 mpc/ui_mpc_config.py 的 MODEL_PATH，可通过 --mpc-model 指定），
 并在 3 自由度 roll 锁定模型上求解固定时域最优控制问题：仿真后端把 roll 锁定到配置的 LOCK_ANGLE，
-只优化大 yaw、小 yaw、pitch，返回的 roll 力矩为零；实车 C++ worker 以首帧观测的 roll 角作为锁定角并开启
-IPC roll 固定模式，使模型锁定角与实车机械锁定角一致。MPC 模型的质量、质心、安装偏置与阻尼取辨识值，
+只优化大 yaw、小 yaw、pitch，返回的 roll 力矩为零；现场设备 C++ worker 以首帧观测的 roll 角作为锁定角并开启
+IPC roll 固定模式，使模型锁定角与现场设备机械锁定角一致。MPC 模型的质量、质心、安装偏置与阻尼取辨识值，
 惯量来源默认取配置的 INERTIA_SOURCE（cad 时用 CAD 先验），`--mpc-inertia identified` 可切回纯辨识惯量。
 代价包含角度跟踪、零目标的速度正则化、力矩幅值、力矩变化率与关节软限位，求解器在 C++ 端用反向伴随梯度
 完成优化；目标位置由按键以固定速度移动，预测区间内的目标取当前目标常值。控制器使用单一权重组，不含
@@ -41,8 +41,8 @@ IPC roll 固定模式，使模型锁定角与实车机械锁定角一致。MPC �
 扰动观测器时间常数、泄漏时间常数、各轴限幅与底盘运动滤波时间常数）集中在 mpc/ui_mpc_config.py。
 
 界面按观测中的坡度、坡向与底盘 yaw 计算底盘姿态 R0 = R_G R_z(ψ)，地面、基座与四个刚体都画在
-该姿态下。仿真后端可在启动时设置坡度、坡向、底盘 yaw 与参考点加速度；实机后端每个控制拍用头部
-IMU 反解的坡度、坡向与 yaw 更新显示，底盘加速度暂未解算，显示留空。实机后端的坡面旋转经过
+该姿态下。仿真后端可在启动时设置坡度、坡向、底盘 yaw 与参考点加速度；现场设备后端每个控制拍用头部
+IMU 反解的坡度、坡向与 yaw 更新显示，底盘加速度暂未解算，显示留空。现场设备后端的坡面旋转经过
 低通滤波，底盘 yaw 角经过 EKF 滤波；观测中的关节角是随滤波结果修正后的值，界面显示与之一致。
 
 用法：
@@ -50,7 +50,7 @@ IMU 反解的坡度、坡向与 yaw 更新显示，底盘加速度暂未解算�
   python ui.py --mode rl              # 启动即进入策略模式
   python ui.py --mode mpc             # 启动即进入 MPC 模式
   python ui.py --mode mpc --slope-angle 12 --slope-direction -35 --base-yaw 25 --base-acceleration 0.1 -0.05 0.2
-  python ui.py --robot --mode mpc     # 实机后端，坡度、坡向、底盘 yaw 来自 IMU 反解
+  python ui.py --device --mode mpc     # 现场设备后端，坡度、坡向、底盘 yaw 来自 IMU 反解
   python ui.py --direct --steps 100 --mode rl --torque 1   # 无界面自检
   python ui.py --direct --steps 100 --mode mpc --torque 1  # MPC 无界面自检
 
@@ -197,7 +197,7 @@ def load_mpc_model(path: Path, inertia: str | None = None) -> gd.TcrgModel:
     inertia 为 None 时取 mpc.ui_mpc_config.INERTIA_SOURCE。inertia="cad" 时质量、质心、
     安装偏置与阻尼取辨识值，惯量取 CAD 先验；inertia="identified" 时全部取辨识值。
     辨识得到的 roll、小 yaw、pitch 惯量比 CAD 大一个数量级以上，直接用它们做闭环预测
-    会让 pitch 在松手后进入极限环；惯量改用 CAD 先验后实车目标阶跃回中心可以稳定收敛。
+    会让 pitch 在松手后进入极限环；惯量改用 CAD 先验后现场设备目标阶跃回中心可以稳定收敛。
     """
     if inertia is None:
         inertia = mpc_config.INERTIA_SOURCE
@@ -612,20 +612,20 @@ def main() -> int:
     parser.add_argument("--base-acceleration", type=float, nargs=3,
                         default=(0.0, 0.0, 0.0), metavar=("AX", "AY", "AZ"),
                         help="仿真模式下底盘参考点线加速度，m/s²")
-    parser.add_argument("--robot", action="store_true",
-                        help="连接实车控制器，坡度、坡向与底盘 yaw 取头部 IMU 反解值")
+    parser.add_argument("--device", action="store_true",
+                        help="连接现场设备，坡度、坡向与底盘 yaw 取头部 IMU 反解值")
     arguments = parser.parse_args()
-    if arguments.log is None and arguments.robot and arguments.mode == "mpc":
+    if arguments.log is None and arguments.device and arguments.mode == "mpc":
         arguments.log = Path("data") / "ui_mpc_trace.csv"
 
-    use_cpp = arguments.robot and arguments.mode == "mpc"
+    use_cpp = arguments.device and arguments.mode == "mpc"
     environment = None
     if use_cpp:
         model = load_mpc_model(arguments.mpc_model, arguments.mpc_inertia)
         environment = CppMpcEnvironment(model, log_path=arguments.log)
-    elif arguments.robot:
-        from robot_env import RealGimbalEnv
-        environment = RealGimbalEnv()
+    elif arguments.device:
+        from device_env import FieldGimbalEnv
+        environment = FieldGimbalEnv()
     viewer = Viewer(direct=arguments.direct, mode=arguments.mode,
                     target_rate=arguments.target_rate, policy_path=arguments.policy,
                     environment=environment, mpc_model_path=arguments.mpc_model,

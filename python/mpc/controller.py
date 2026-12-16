@@ -2,7 +2,7 @@
 
 Python 只负责把当前状态、地形、底盘状态与未来目标角度交给 gimbal_dynamics.MpcSolver；
 C++ 端完成代价组装、反向伴随梯度、投影 L-BFGS 与箱约束，返回本拍力矩。箱约束为各轴
-±params.AXIS_TORQUE_LIMIT，取实车通信子模组 McuDataPreprocessor 中四个力矩最大值的绝对值。
+±params.AXIS_TORQUE_LIMIT，取现场设备通信库 McuDataPreprocessor 中四个力矩最大值的绝对值。
 热启动解与上一拍实际力矩由求解器内部维护，reset() 清除。
 
 代价（K 为预测步数，损失按 1/K 取时间平均）：
@@ -31,7 +31,7 @@ import params
 DT = gimbal_env.DT
 REFINEMENT = gimbal_env.REFINEMENT
 
-# 各轴力矩上限（N·m），取实车通信子模组 McuDataPreprocessor 中四个力矩最大值的绝对值。
+# 各轴力矩上限（N·m），取现场设备通信库 McuDataPreprocessor 中四个力矩最大值的绝对值。
 TORQUE_LIMIT = np.asarray(params.AXIS_TORQUE_LIMIT, dtype=float)
 
 HORIZON = 20

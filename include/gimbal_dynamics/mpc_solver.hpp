@@ -35,7 +35,7 @@ struct ConfigT {
     std::size_t horizon = 20;
     Real step = Real(0.01);
     int refinement = 2;
-    // 各关节力矩上限（N·m），取实车通信子模组 McuDataPreprocessor 中四个力矩最大值的绝对值；
+    // 各关节力矩上限（N·m），取现场设备通信库 McuDataPreprocessor 中四个力矩最大值的绝对值；
     // 关节顺序：大 yaw、roll、小 yaw、pitch。
     math::Vector<Real, 4> torque_limit =
         math::Vector<Real, 4>::from(Real(6.561), Real(6.640), Real(2.000), Real(3.992));

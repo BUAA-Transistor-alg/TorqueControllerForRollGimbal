@@ -1,6 +1,6 @@
-"""roll 轴锁定三自由度数据采集（实车）。
+"""roll 轴锁定三自由度数据采集（现场设备）。
 
-车辆交付时 roll 已由机械锁定。本脚本通过 robot_ipc 接管四轴纯力矩，用
+拍摄车交付时 roll 已由机械锁定。本脚本通过 device_ipc 接管四轴纯力矩，用
 set_roll_lock 打开姿态滤波的 roll 固定模式（IPC 同时屏蔽 roll 力矩），按
 collect_roll_locked.py 的分段协议在三轴闭环采集，保存格式与仿真数据一致。
 
@@ -12,7 +12,7 @@ collect_roll_locked.py 的分段协议在三轴闭环采集，保存格式与仿
   * 小 yaw 与 pitch 的硬限位取手动遥控端点内侧 0.03 rad；采集目标在硬限位内侧再留 0.07 rad 并填满该区间；实际越界时丢弃该段重采；
   * 小 yaw 与 pitch 的目标位置经过速度、加速度受限的平滑，避免目标切换造成力矩饱和与机械冲击。
 
-运行前确认车辆静止、roll 已机械锁定、串口通信服务端已启动。
+运行前确认拍摄车静止、roll 已机械锁定、串口通信服务端已启动。
 
 用法：
     python3 python/acquisition/collect_roll_locked_real.py \
@@ -36,7 +36,7 @@ import numpy as np
 import params
 from collect_roll_locked import JOINTS, JOINT_NAMES, KINDS, reference
 from gimbal_env import DT, JOINT_LIMITS
-from robot_ipc import Robot
+from device_ipc import Device
 
 SEGMENTS = 24
 POINTS = 300
@@ -71,8 +71,8 @@ def joint_vector(frame, name: str) -> np.ndarray:
     return np.array([values[joint] for joint in JOINTS], dtype=float)
 
 
-def write_torque(robot: Robot, command: np.ndarray) -> None:
-    robot.write_torque([float(command[0]), 0.0, float(command[1]), float(command[2])])
+def write_torque(device: Device, command: np.ndarray) -> None:
+    device.write_torque([float(command[0]), 0.0, float(command[1]), float(command[2])])
 
 
 def pace(deadline: float) -> float:
@@ -115,7 +115,7 @@ def smooth_joint_target(start: float, desired: np.ndarray, max_velocity: float,
     return target, velocity
 
 
-def hold(robot: Robot, target_q: np.ndarray, target_v: np.ndarray, points: int,
+def hold(device: Device, target_q: np.ndarray, target_v: np.ndarray, points: int,
          frame, initial_integral: np.ndarray):
     """沿保持目标轨迹做 PID 保持，返回末帧与积分状态。"""
     integral = np.array(initial_integral, dtype=float, copy=True)
@@ -125,15 +125,15 @@ def hold(robot: Robot, target_q: np.ndarray, target_v: np.ndarray, points: int,
         velocity = joint_vector(frame, "velocity")
         command, integral = pid_command(target_q[k] - current, integral, target_v[k],
                                         velocity)
-        write_torque(robot, command)
+        write_torque(device, command)
         deadline = pace(deadline)
-        frame = robot.update()
+        frame = device.update()
     return frame, integral
 
 
-def hold_at_current(robot: Robot, points: int, initial_integral: np.ndarray):
+def hold_at_current(device: Device, points: int, initial_integral: np.ndarray):
     """大 yaw 保持当前角，小 yaw 平滑回到 0，pitch 到 -0.1，返回末帧与积分状态。"""
-    frame = robot.update()
+    frame = device.update()
     held = joint_vector(frame, "angle")
     target_q = np.tile(held, (points, 1))
     target_v = np.zeros((points, 3))
@@ -149,7 +149,7 @@ def hold_at_current(robot: Robot, points: int, initial_integral: np.ndarray):
         PITCH_TARGET_TRACK_GAIN)
     target_q[:, PITCH_COLUMN] = target
     target_v[:, PITCH_COLUMN] = velocity
-    return hold(robot, target_q, target_v, points, frame, initial_integral)
+    return hold(device, target_q, target_v, points, frame, initial_integral)
 
 
 def fit_target(target_q: np.ndarray, target_v: np.ndarray,
@@ -178,7 +178,7 @@ def fit_target(target_q: np.ndarray, target_v: np.ndarray,
     return True
 
 
-def run_segment(robot: Robot, target_q: np.ndarray, target_v: np.ndarray,
+def run_segment(device: Device, target_q: np.ndarray, target_v: np.ndarray,
                 initial_frame, initial_integral: np.ndarray, points: int):
     """按目标轨迹推进一段；小 yaw 或 pitch 实际越界时返回 None。"""
     q = np.zeros((points, 3))
@@ -197,12 +197,12 @@ def run_segment(robot: Robot, target_q: np.ndarray, target_v: np.ndarray,
         for column, joint in LIMITED_COLUMNS:
             low, high = JOINT_LIMITS[joint]
             if current[column] < low or current[column] > high:
-                write_torque(robot, np.zeros(3))
+                write_torque(device, np.zeros(3))
                 return None
         command, integral = pid_command(
             target_q[k, list(JOINTS)] - current, integral,
             target_v[k, list(JOINTS)], velocity)
-        write_torque(robot, command)
+        write_torque(device, command)
         q[k] = current
         qdot[k] = velocity
         tau[k] = command
@@ -212,7 +212,7 @@ def run_segment(robot: Robot, target_q: np.ndarray, target_v: np.ndarray,
         imu_age[k] = float(frame.imu_age)
         deadline = pace(deadline)
         if k + 1 < points:
-            frame = robot.update()
+            frame = device.update()
     return dict(q=q, qdot=qdot, tau=tau, torque_readback=torque_readback,
                 server_time=server_time, mcu_age=mcu_age, imu_age=imu_age,
                 integral=integral)
@@ -220,13 +220,13 @@ def run_segment(robot: Robot, target_q: np.ndarray, target_v: np.ndarray,
 
 def collect(arguments) -> None:
     rng = np.random.default_rng(arguments.seed)
-    robot = Robot(arguments.shm_name, arguments.sample_timeout)
+    device = Device(arguments.shm_name, arguments.sample_timeout)
     try:
-        robot.write_torque(np.zeros(4))
-        robot.reset()
-        first = robot.update()
+        device.write_torque(np.zeros(4))
+        device.reset()
+        first = device.update()
         locked_angle = float(first.angle[1])
-        robot.set_roll_lock(locked_angle)
+        device.set_roll_lock(locked_angle)
         print(f"锁定角 {locked_angle:.4f} rad；接管四轴纯力矩，roll 力矩由 IPC 屏蔽")
 
         q = np.zeros((arguments.segments, arguments.points, 3))
@@ -247,7 +247,7 @@ def collect(arguments) -> None:
             kind = KINDS[segment % len(KINDS)]
             record = None
             for _attempt in range(MAX_ATTEMPTS):
-                settled, integral = hold_at_current(robot, arguments.hold_points,
+                settled, integral = hold_at_current(device, arguments.hold_points,
                                                     integral)
                 start_angle = joint_vector(settled, "angle")
                 target_q, target_v = reference(rng, arguments.points, kind, 1.0)
@@ -268,7 +268,7 @@ def collect(arguments) -> None:
                         max_velocity, max_acceleration, track_gain)
                     target_q[:, joint] = target
                     target_v[:, joint] = velocity
-                result = run_segment(robot, target_q, target_v, settled, integral,
+                result = run_segment(device, target_q, target_v, settled, integral,
                                      arguments.points)
                 if result is not None:
                     record = result
@@ -331,18 +331,18 @@ def collect(arguments) -> None:
         print(f"力矩范围 [{tau.min():.4f}, {tau.max():.4f}] N·m")
     finally:
         try:
-            robot.write_torque(np.zeros(4))
+            device.write_torque(np.zeros(4))
         finally:
-            robot.close()
+            device.close()
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="roll 轴锁定三自由度数据采集（实车）")
+    parser = argparse.ArgumentParser(description="roll 轴锁定三自由度数据采集（现场设备）")
     parser.add_argument("--segments", type=int, default=SEGMENTS)
     parser.add_argument("--points", type=int, default=POINTS)
     parser.add_argument("--seed", type=int, default=20261201)
     parser.add_argument("--output", type=Path, default=Path("data/roll_locked_data_real.npz"))
-    parser.add_argument("--shm-name", default="/s2c_serial_comm")
+    parser.add_argument("--shm-name", default="/bcl_serial_comm")
     parser.add_argument("--sample-timeout", type=float, default=0.5)
     parser.add_argument("--hold-points", type=int, default=HOLD_POINTS)
     arguments = parser.parse_args()

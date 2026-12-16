@@ -37,13 +37,13 @@ std::string shared_name(const char* name) {
 
 int main(int argc, char** argv) {
     if (argc != 6) {
-        std::fprintf(stderr, "用法: %s <控制共享内存> <机器人共享内存> <模型配置> <日志> <采样超时>\n",
+        std::fprintf(stderr, "用法: %s <控制共享内存> <现场设备共享内存> <模型配置> <日志> <采样超时>\n",
                      argv[0]);
         return 2;
     }
     prctl(PR_SET_PDEATHSIG, SIGTERM);
     const std::string control_name = shared_name(argv[1]);
-    const std::string robot_name = argv[2];
+    const std::string device_name = argv[2];
     const char* boot_path = argv[3];
     const char* log_path = argv[4];
     const double sample_timeout = parse_double(argv[5]);
@@ -84,7 +84,7 @@ int main(int argc, char** argv) {
     TcrgUiMpcShared* shared = static_cast<TcrgUiMpcShared*>(mapping);
 
     TcrgUiMpcWorker* worker = tcrg_ui_mpc_worker_create(
-        &model, &config, robot_name.c_str(), sample_timeout, log_path);
+        &model, &config, device_name.c_str(), sample_timeout, log_path);
     if (worker == nullptr) {
         TcrgUiMpcSnapshot failed{};
         failed.error = 1;

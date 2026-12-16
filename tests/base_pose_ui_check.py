@@ -73,7 +73,7 @@ def check_simulation_config() -> None:
 
 
 class RealtimeEnvironment:
-    """以变化的坡度与 yaw 模拟实机 IMU 反解值，用于检查界面逐拍更新。"""
+    """以变化的坡度与 yaw 模拟现场设备 IMU 反解值，用于检查界面逐拍更新。"""
 
     supports_roll_lock = False
     supports_base_acceleration = False
@@ -107,18 +107,18 @@ def check_realtime_pose() -> None:
     viewer = Viewer(direct=True, mode="torque", environment=RealtimeEnvironment())
     try:
         if viewer.base_acceleration_available:
-            raise RuntimeError("实机后端不应把底盘加速度标记为可用")
+            raise RuntimeError("现场设备后端不应把底盘加速度标记为可用")
         for _ in range(3):
             viewer.advance()
             slope = float(viewer.observation["slope_angle"])
             direction = float(viewer.observation["slope_direction"])
             yaw = float(viewer.observation["base_yaw"])
             rotation = base_rotation(slope, direction, yaw)
-            check_pose(viewer.base_body, np.zeros(3), rotation, "实机基座")
+            check_pose(viewer.base_body, np.zeros(3), rotation, "现场设备基座")
             poses = link_poses([float(value) for value in viewer.observation["angle"]],
                                rotation)
-            check_pose(viewer.bodies[0], poses[0][0], poses[0][1], "实机刚体1")
-        print("实机反解坡度与底盘 yaw 的逐拍显示校验通过")
+            check_pose(viewer.bodies[0], poses[0][0], poses[0][1], "现场设备刚体1")
+        print("现场设备反解坡度与底盘 yaw 的逐拍显示校验通过")
     finally:
         viewer.close()
 

@@ -13,7 +13,7 @@ reset 接收一个配置字典，返回实际采用的观测字典——仿真�
 （关节角、关节角速度、实际施加力矩、坡度、坡向、底盘状态、时间）。
 
 真实环境接入时实现同样的接口即可：reset 返回实测初值，step 返回实测状态；
-实车环境的实现见 robot_env.RealGimbalEnv。
+现场设备环境的实现见 device_env.FieldGimbalEnv。
 """
 
 from __future__ import annotations
@@ -71,7 +71,7 @@ class Environment(abc.ABC):
     """采集脚本依赖的环境接口。"""
 
     supports_roll_lock = False
-    # 观测是否包含实测底盘参考点线加速度；实车暂未解算，界面显示留空
+    # 观测是否包含实测底盘参考点线加速度；现场设备暂未解算，界面显示留空
     supports_base_acceleration = True
 
     @abc.abstractmethod

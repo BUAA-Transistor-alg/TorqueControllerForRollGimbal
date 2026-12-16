@@ -272,7 +272,7 @@ struct TcrgUiMpcWorker {
     std::atomic<bool> running{false};
     std::atomic<bool> reset_requested{false};
 
-    TcrgRobot* robot = nullptr;
+    TcrgDevice* device = nullptr;
     TcrgRollLockedMpc* solver = nullptr;
     TcrgContext* context = nullptr;
     double locked_angle = 0.0;
@@ -336,7 +336,7 @@ void worker_error(TcrgUiMpcWorker* worker, const std::string& message) {
 
 void write_zero_torque(TcrgUiMpcWorker* worker) {
     const double zero[4] = {0.0, 0.0, 0.0, 0.0};
-    tcrg_robot_ipc_write_torque(worker->robot, zero);
+    tcrg_device_ipc_write_torque(worker->device, zero);
 }
 
 void write_target_snapshot(TcrgUiMpcWorker* worker, const std::array<double, 3>& target) {
@@ -347,7 +347,7 @@ void write_target_snapshot(TcrgUiMpcWorker* worker, const std::array<double, 3>&
     worker->snapshot.target[3] = target[2];
 }
 
-void publish_state(TcrgUiMpcWorker* worker, const TcrgRobotObservation& observation,
+void publish_state(TcrgUiMpcWorker* worker, const TcrgDeviceObservation& observation,
                    const std::array<double, 3>& target, const double torque[4],
                    const std::array<double, 3>& disturbance,
                    const std::array<double, 3>& residual, double control_time,
@@ -384,7 +384,7 @@ void publish_state(TcrgUiMpcWorker* worker, const TcrgRobotObservation& observat
 }
 
 // 以当前位形的模型静态重力矩作为 MPC 冷启动的上一拍力矩，避免启动/复位后力矩从零缓慢爬升
-bool seed_static_torque(TcrgUiMpcWorker* worker, const TcrgRobotObservation& observation) {
+bool seed_static_torque(TcrgUiMpcWorker* worker, const TcrgDeviceObservation& observation) {
     const TcrgTerrain terrain{observation.slope_angle, observation.slope_direction};
     const TcrgBaseState base{{0.0, 0.0, 0.0}, observation.base_yaw, 0.0, 0.0};
     const TcrgRollLockedState state{
@@ -400,7 +400,7 @@ bool seed_static_torque(TcrgUiMpcWorker* worker, const TcrgRobotObservation& obs
     return tcrg_roll_locked_mpc_set_previous_torque(worker->solver, torque) == 0;
 }
 
-bool handle_reset(TcrgUiMpcWorker* worker, const TcrgRobotObservation& observation) {
+bool handle_reset(TcrgUiMpcWorker* worker, const TcrgDeviceObservation& observation) {
     std::array<double, 3> current{observation.angle[0], observation.angle[2],
                                   observation.angle[3]};
     current = clamp_target(current, worker->config);
@@ -475,7 +475,7 @@ void write_log_header(TcrgUiMpcWorker* worker) {
 }
 
 void write_log_row(TcrgUiMpcWorker* worker, double control_time, double measured_dt,
-                   const TcrgRobotObservation& observation,
+                   const TcrgDeviceObservation& observation,
                    const std::array<double, 3>& target, const double torque[4],
                    const std::array<double, 3>& disturbance,
                    const std::array<double, 3>& residual,
@@ -540,9 +540,9 @@ void control_loop(TcrgUiMpcWorker* worker) {
         const double control_time =
             std::chrono::duration<double>(tick_start - worker->started_at).count();
 
-        TcrgRobotObservation observation{};
-        if (tcrg_robot_ipc_update(worker->robot, &observation) != 0) {
-            worker_error(worker, std::string("实车读取失败：") + tcrg_robot_ipc_last_error());
+        TcrgDeviceObservation observation{};
+        if (tcrg_device_ipc_update(worker->device, &observation) != 0) {
+            worker_error(worker, std::string("现场设备读取失败：") + tcrg_device_ipc_last_error());
             write_zero_torque(worker);
             break;
         }
@@ -557,9 +557,9 @@ void control_loop(TcrgUiMpcWorker* worker) {
             break;
         }
         if (worker->reset_requested.exchange(false)) {
-            tcrg_robot_ipc_reset(worker->robot);
-            if (tcrg_robot_ipc_update(worker->robot, &observation) != 0) {
-                worker_error(worker, std::string("复位读取失败：") + tcrg_robot_ipc_last_error());
+            tcrg_device_ipc_reset(worker->device);
+            if (tcrg_device_ipc_update(worker->device, &observation) != 0) {
+                worker_error(worker, std::string("复位读取失败：") + tcrg_device_ipc_last_error());
                 write_zero_torque(worker);
                 break;
             }
@@ -932,8 +932,8 @@ void control_loop(TcrgUiMpcWorker* worker) {
                 torque4[3] += worker->disturbance_torque[2];
             }
         }
-        if (tcrg_robot_ipc_write_torque(worker->robot, torque4) != 0) {
-            worker_error(worker, std::string("实车力矩写入失败：") + tcrg_robot_ipc_last_error());
+        if (tcrg_device_ipc_write_torque(worker->device, torque4) != 0) {
+            worker_error(worker, std::string("现场设备力矩写入失败：") + tcrg_device_ipc_last_error());
             break;
         }
         write_log_row(worker, control_time, measured_dt, observation, target, torque4,
@@ -1025,39 +1025,39 @@ TcrgUiMpcWorker* tcrg_ui_mpc_worker_create(const TcrgModel* model,
     }
     worker->snapshot.running = 1;
     try {
-        worker->robot = tcrg_robot_ipc_create(shm_name, sample_timeout);
-        if (worker->robot == nullptr) {
-            throw std::runtime_error(std::string("创建实车句柄失败：") +
-                                     tcrg_robot_ipc_last_error());
+        worker->device = tcrg_device_ipc_create(shm_name, sample_timeout);
+        if (worker->device == nullptr) {
+            throw std::runtime_error(std::string("创建现场设备句柄失败：") +
+                                     tcrg_device_ipc_last_error());
         }
         worker->context = tcrg_context_create(1);
         if (worker->context == nullptr) {
             throw std::runtime_error(std::string("创建预测上下文失败：") + tcrg_last_error());
         }
         const double zero[4] = {0.0, 0.0, 0.0, 0.0};
-        tcrg_robot_ipc_reset(worker->robot);
-        if (tcrg_robot_ipc_write_torque(worker->robot, zero) != 0) {
+        tcrg_device_ipc_reset(worker->device);
+        if (tcrg_device_ipc_write_torque(worker->device, zero) != 0) {
             throw std::runtime_error(std::string("写入初始零力矩失败：") +
-                                     tcrg_robot_ipc_last_error());
+                                     tcrg_device_ipc_last_error());
         }
-        TcrgRobotObservation observation{};
-        if (tcrg_robot_ipc_update(worker->robot, &observation) != 0) {
+        TcrgDeviceObservation observation{};
+        if (tcrg_device_ipc_update(worker->device, &observation) != 0) {
             throw std::runtime_error(std::string("读取初始状态失败：") +
-                                     tcrg_robot_ipc_last_error());
+                                     tcrg_device_ipc_last_error());
         }
-        // 实车 roll 锁定角取 reset 后首帧的滚转角，并开启 IPC roll 固定模式，
-        // 使模型锁定角、观测一致性与实车机械锁定角一致
+        // 现场设备 roll 锁定角取 reset 后首帧的滚转角，并开启 IPC roll 固定模式，
+        // 使模型锁定角、观测一致性与现场设备机械锁定角一致
         const double locked_angle = observation.angle[1];
         if (!std::isfinite(locked_angle)) {
             throw std::runtime_error("初始 roll 角不是有限值");
         }
-        if (tcrg_robot_ipc_set_roll_lock(worker->robot, locked_angle) != 0) {
+        if (tcrg_device_ipc_set_roll_lock(worker->device, locked_angle) != 0) {
             throw std::runtime_error(std::string("开启 roll 固定模式失败：") +
-                                     tcrg_robot_ipc_last_error());
+                                     tcrg_device_ipc_last_error());
         }
-        if (tcrg_robot_ipc_update(worker->robot, &observation) != 0) {
+        if (tcrg_device_ipc_update(worker->device, &observation) != 0) {
             throw std::runtime_error(std::string("roll 固定后读取初始状态失败：") +
-                                     tcrg_robot_ipc_last_error());
+                                     tcrg_device_ipc_last_error());
         }
         observation.angle[0] = wrap_big_yaw(observation.angle[0]);
         worker->locked_angle = locked_angle;
@@ -1118,8 +1118,8 @@ TcrgUiMpcWorker* tcrg_ui_mpc_worker_create(const TcrgModel* model,
         if (worker->context != nullptr) {
             tcrg_context_destroy(worker->context);
         }
-        if (worker->robot != nullptr) {
-            tcrg_robot_ipc_destroy(worker->robot);
+        if (worker->device != nullptr) {
+            tcrg_device_ipc_destroy(worker->device);
         }
         delete worker;
         set_global_error(error.what());
@@ -1136,7 +1136,7 @@ void tcrg_ui_mpc_worker_destroy(TcrgUiMpcWorker* worker) {
     if (worker->control.joinable()) {
         worker->control.join();
     }
-    if (worker->robot != nullptr) {
+    if (worker->device != nullptr) {
         write_zero_torque(worker);
     }
     if (worker->solver != nullptr) {
@@ -1145,8 +1145,8 @@ void tcrg_ui_mpc_worker_destroy(TcrgUiMpcWorker* worker) {
     if (worker->context != nullptr) {
         tcrg_context_destroy(worker->context);
     }
-    if (worker->robot != nullptr) {
-        tcrg_robot_ipc_destroy(worker->robot);
+    if (worker->device != nullptr) {
+        tcrg_device_ipc_destroy(worker->device);
     }
     delete worker;
 }

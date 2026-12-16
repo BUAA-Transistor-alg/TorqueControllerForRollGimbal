@@ -11,7 +11,7 @@
   dt, points, gravity
   mass, com, inertia, joint_offsets, damping  真实四自由度参数
 
-本脚本在仿真环境中按计算速度推进，不等待实时；实车采集使用
+本脚本在仿真环境中按计算速度推进，不等待实时；现场设备采集使用
 python/acquisition/collect_roll_locked_real.py。
 """
 
@@ -178,7 +178,7 @@ def simulate_segment(rng: np.random.Generator, kind: str, strength: float, point
 
 
 def collect(segments: int, seed: int, points: int, output: Path) -> None:
-    print("仿真采集：按计算速度推进，不等待实时；实车采集使用 collect_roll_locked_real.py")
+    print("仿真采集：按计算速度推进，不等待实时；现场设备采集使用 collect_roll_locked_real.py")
     rng = np.random.default_rng(seed)
     q = np.zeros((segments, points, 3))
     qdot = np.zeros((segments, points, 3))

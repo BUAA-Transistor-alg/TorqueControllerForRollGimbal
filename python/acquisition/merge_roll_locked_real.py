@@ -1,4 +1,4 @@
-"""把多批 roll 锁定实车采集数据按分段合并成一个数据集。
+"""把多批 roll 锁定现场设备采集数据按分段合并成一个数据集。
 
 每批数据由 collect_roll_locked_real.py 生成，分段的字段沿第 0 维拼接；
 常数参数与配置字段要求各批一致，只保留一份。
@@ -25,7 +25,7 @@ GLOBAL_FIELDS = (
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="合并 roll 锁定实车采集数据")
+    parser = argparse.ArgumentParser(description="合并 roll 锁定现场设备采集数据")
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("inputs", type=Path, nargs="+")
     arguments = parser.parse_args()

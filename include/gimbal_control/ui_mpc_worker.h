@@ -1,14 +1,14 @@
 #pragma once
 
-// 实车 MPC 控制工作线程的 C 接口。
-// 工作线程在 C++ 内完成 100 Hz 定时、实车 IPC 读写、目标移动、roll 锁定一致性、
+// 现场设备 MPC 控制工作线程的 C 接口。
+// 工作线程在 C++ 内完成 100 Hz 定时、现场设备 IPC 读写、目标移动、roll 锁定一致性、
 // 底盘运动输入滤波、常数输入扰动估计、三自由度 MPC、力矩限幅与完整轨迹记录；Python
 // 界面只负责绘图、键盘与读取快照。控制器不含积分项与固定力矩偏置：模型失配与摩擦由
 // 预测模型中的常数输入扰动状态补偿，扰动由一步预测残差观测并带泄漏项；预测模型使用
 // 有效力矩 u+d，输出仍是受 TORQUE_LIMIT 约束的施加力矩 u。
 
 #include "gimbal_dynamics/c_api.h"
-#include "robot_ipc/robot_ipc.h"
+#include "device_ipc/device_ipc.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -23,7 +23,7 @@ typedef struct TcrgUiMpcConfig {
     int refinement;
     int max_iter;
     double tolerance;
-    // 仿真默认锁定角；实车 worker 以首帧观测的 roll 角覆盖并开启 IPC roll 固定模式
+    // 仿真默认锁定角；现场设备 worker 以首帧观测的 roll 角覆盖并开启 IPC roll 固定模式
     double lock_angle;
     double torque_limit[3];
     double target_lower[3];
@@ -46,7 +46,7 @@ typedef struct TcrgUiMpcConfig {
     // 底盘 yaw 角速度与角加速度模型输入的滤波时间常数（秒）；raw 角加速度噪声可达数十 rad/s²
     double base_motion_time_constant;
     double angular_velocity_limit;
-    // 结构模态陷波：实车脉冲模态在 pitch 轴约 5.5 Hz、小 yaw/大 yaw 轴约 10.7 Hz 出现轻阻尼振荡；
+    // 结构模态陷波：现场设备脉冲模态在 pitch 轴约 5.5 Hz、小 yaw/大 yaw 轴约 10.7 Hz 出现轻阻尼振荡；
     // 每轴串联两个二阶陷波，测量端与力矩指令端可分别开关。
     int notch_enable;
     int notch_on_measurement;

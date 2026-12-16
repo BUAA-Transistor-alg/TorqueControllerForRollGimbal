@@ -2,7 +2,7 @@
 
 // Pitch 轴独立预览控制器生产参数，与 Python 镜像 python/visualization/pitch_controller.py 逐项对应。
 //
-// 参数来源：research/pitch/control/params_real.json（2026-12-16 17:11 最终实车冻结版）：
+// 参数来源：research/pitch/control/params_real.json（2026-12-16 17:11 最终现场设备冻结版）：
 // 模型、LQR 权重、P_N、K_LIST、G_LIST、Q/R 保持 15:11 高增益冻结值；KF 采用 process_d=2e-5
 // （kProcessD=2e-5）对应稳态增益，kKfL 按 12 位有效数字冻结（与 Python 镜像逐位一致；
 // cpp_params.json 的 kf.L 与原型计算值为全精度，差 <1e-8）；torque_rate_limit=8.0、delay_steps=1、
@@ -29,7 +29,7 @@ inline constexpr double kModeStiffness = 796.8323809263503;
 inline constexpr double kModeDamping = 1.5305839408289472;
 inline constexpr double kModeFrequencyHz = 5.8;
 inline constexpr double kModeDampingRatio = 0.035;
-// 实车辨识时重力前馈以 hybrid_fit 定义；生产运行时用下方固定二次曲线，保留该标志仅作来源记录
+// 现场设备辨识时重力前馈以 hybrid_fit 定义；生产运行时用下方固定二次曲线，保留该标志仅作来源记录
 inline constexpr bool kGravityModeHybridFit = true;
 inline constexpr double kGravityOffset = 0.1;
 inline constexpr double kGravitySlope = 0.7;

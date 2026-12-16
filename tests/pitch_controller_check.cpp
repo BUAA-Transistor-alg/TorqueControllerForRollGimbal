@@ -1,4 +1,4 @@
-// 校验 pitch 独立预览控制器（task-8，最终实车冻结参数）：
+// 校验 pitch 独立预览控制器（task-8，最终现场设备冻结参数）：
 // 1) 固定序列 A/B 对照 Python 生产镜像生成的参考输出；
 // 2) 冻结常量守卫、protection、rate limit（8.0 不构成约束）、external target、applied history 与参数校验；
 // 3) --dump 输出完整输入/输出 JSON 行，供 tests/ui_mpc_pitch_check.py 做 C++/Python 逐拍全字段对照。

@@ -1,4 +1,4 @@
-"""实车 roll 锁定模型的开环回放与原始记录对照图。
+"""现场设备 roll 锁定模型的开环回放与原始记录对照图。
 
 开环回放使用记录的力矩序列与记录初值，比较模型预测的关节角、角速度与原始记录；
 同时用模型在记录轨迹上计算逆动力学力矩，与记录力矩对照。输出目录包含：
@@ -159,7 +159,7 @@ def plot_detail(dataset, model, segment, label, prediction, torque_model, output
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="实车开环回放与原始记录对照图")
+    parser = argparse.ArgumentParser(description="现场设备开环回放与原始记录对照图")
     parser.add_argument("--data", type=Path, default=ROOT / "data" / "roll_locked_data_real.npz")
     parser.add_argument("--model", type=Path,
                         default=ROOT / "data" / "roll_locked_model_real.npz")
@@ -197,10 +197,10 @@ def main() -> None:
                   f"1s RMSE {np.sqrt(np.mean(errors[chosen, :100] ** 2)):.4f} rad")
 
         plot_angles(dataset, model, selected, predictions, chunk_labels, 300,
-                    "实车开环回放：整段 3 s 关节角对照", rank,
+                    "现场设备开环回放：整段 3 s 关节角对照", rank,
                     arguments.output_dir / "open_loop_angles_3s.png")
         plot_angles(dataset, model, selected, predictions, chunk_labels, 100,
-                    "实车开环回放：前 1 s 关节角对照", rank,
+                    "现场设备开环回放：前 1 s 关节角对照", rank,
                     arguments.output_dir / "open_loop_angles_1s.png")
         for segment, label in zip(selected, chunk_labels):
             torque_model = simulate_inverse_dynamics(dataset, model, segment, context)
