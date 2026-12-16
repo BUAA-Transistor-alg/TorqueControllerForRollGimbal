@@ -10,6 +10,11 @@ DISTURBANCE_LEAK_TIME_CONSTANT、各轴限幅 DISTURBANCE_LIMIT），预测模�
 出现缓慢粘滑极限环。底盘 yaw 角速度与角加速度经 BASE_MOTION_TIME_CONSTANT 一阶低通滤波后
 作为模型输入，抑制角加速度数值差分噪声对求解与预测的干扰。实车 worker 以首帧观测的 roll 角
 作为 LOCK_ANGLE 并开启 IPC roll 固定模式；LOCK_ANGLE 供仿真与 Python 控制器使用。
+预测与观测器保持三自由度刚性模型；实车脉冲与失败 trace 辨识出的两阶结构柔性模态由 NOTCH_* 参数
+描述的力矩指令陷波抑制，模态模型与拟合质量见 research/flex/REPORT.md。实车力矩执行延迟由
+DELAY_COMPENSATION_STEPS 设定的 Smith 预测补偿，控制链路的预测日志同步按已排队指令处理。
+大 yaw 为连续旋转关节，控制器与 worker 在控制前把大 yaw 观测角归一到 [-π, π)，目标初始化使用同一
+等价角，避免编码器转角在 ±2π 外时目标被钳位到 +π 导致启动大幅转动。
 """
 
 from __future__ import annotations
@@ -35,10 +40,12 @@ TOLERANCE = 1e-4
 
 TORQUE_LIMIT = (6.561, 2.000, 3.992)
 
-ANGLE_WEIGHTS = (4.0, 3.0, 10.0)
-VELOCITY_WEIGHTS = (0.08, 0.08, 0.15)
+# 实车调参（2026-12-16）：pitch 角度权重 22 与 Td=0.12 使目标循环 0.83~0.91 s 收敛，
+# 高位 2.2 N·m 脉冲稳定；2.5 N·m、0.2 s 脉冲会触发 8 rad/s 保护。
+ANGLE_WEIGHTS = (4.5, 3.3, 22.0)
+VELOCITY_WEIGHTS = (0.08, 0.08, 0.17)
 TORQUE_WEIGHTS = (0.02, 0.02, 0.01)
-TORQUE_RATE_WEIGHTS = (1.2, 1.2, 1.5)
+TORQUE_RATE_WEIGHTS = (1.2, 1.1, 1.2)
 LIMIT_WEIGHTS = (0.0, 200.0, 200.0)
 
 TARGET_BOUNDS = (
@@ -59,3 +66,21 @@ DISTURBANCE_LEAK_TIME_CONSTANT = 3.0
 # 底盘 yaw 角速度与角加速度模型输入的滤波时间常数（秒）；原始角加速度噪声可达数十 rad/s²
 BASE_MOTION_TIME_CONSTANT = 0.2
 ANGULAR_VELOCITY_LIMIT = 8.0
+
+# 结构模态陷波：实车模态脉冲与用户失败 trace 在 pitch 轴 5.5 Hz 附近、小 yaw/大 yaw 轴 10.7 Hz 附近
+# 出现轻阻尼振荡；用每轴串联的两个二阶陷波器抑制力矩指令在模态频段的激励。中心频率 5.5/10.7 Hz、
+# Q=8、深度 -15 dB 按 nominal、强耦合、频率偏移、一拍/两拍延迟与 Smith 预测的柔性 plant 仿真确定；
+# 深度有限值保证低频与高频段增益基本不变。测量陷波会给观测器与 MPC 引入额外相位并在合成刚体测试中
+# 形成毫弧度量级极限环，默认只对力矩指令陷波。测量陷波与力矩陷波可分别开关。
+NOTCH_ENABLE = True
+NOTCH_FREQ_HZ = (5.5, 10.7)
+NOTCH_Q = 8.0
+NOTCH_DEPTH_DB = -15.0
+# 测量陷波会给观测器与 MPC 引入额外相位，在 5.5/10.7 Hz 附近形成小极限环；默认只对力矩指令陷波。
+NOTCH_ON_MEASUREMENT = False
+NOTCH_ON_TORQUE = True
+
+# Smith 型力矩延迟补偿：MPC 初始状态沿最近写入且仍在执行链路中的 D 拍指令加 d_hat 前向预测 D 拍，
+# 使求解器第一拍力矩作用时刻与真实执行时刻一致。实车 MCU 回读严格滞后指令 1 拍，脉冲响应起振
+# 约 1 至 1.5 拍，取 1；±1 拍失配仍稳定，主要损失响应速度。0 表示关闭。
+DELAY_COMPENSATION_STEPS = 1

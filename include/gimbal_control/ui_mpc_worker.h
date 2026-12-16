@@ -46,6 +46,16 @@ typedef struct TcrgUiMpcConfig {
     // 底盘 yaw 角速度与角加速度模型输入的滤波时间常数（秒）；raw 角加速度噪声可达数十 rad/s²
     double base_motion_time_constant;
     double angular_velocity_limit;
+    // 结构模态陷波：实车脉冲模态在 pitch 轴约 5.5 Hz、小 yaw/大 yaw 轴约 10.7 Hz 出现轻阻尼振荡；
+    // 每轴串联两个二阶陷波，测量端与力矩指令端可分别开关。
+    int notch_enable;
+    int notch_on_measurement;
+    int notch_on_torque;
+    double notch_freq_hz[2];
+    double notch_q;
+    double notch_depth_db;
+    // Smith 型力矩延迟补偿：用最近写入且仍在链路中的 D 拍力矩加 d_hat 将 MPC 初始状态前向预测 D 拍
+    int delay_compensation_steps;
 } TcrgUiMpcConfig;
 
 typedef struct TcrgUiMpcSnapshot {

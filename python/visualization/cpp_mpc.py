@@ -61,6 +61,13 @@ class UiMpcConfig(ctypes.Structure):
         ("disturbance_leak_time_constant", ctypes.c_double),
         ("base_motion_time_constant", ctypes.c_double),
         ("angular_velocity_limit", ctypes.c_double),
+        ("notch_enable", ctypes.c_int),
+        ("notch_on_measurement", ctypes.c_int),
+        ("notch_on_torque", ctypes.c_int),
+        ("notch_freq_hz", ctypes.c_double * 2),
+        ("notch_q", ctypes.c_double),
+        ("notch_depth_db", ctypes.c_double),
+        ("delay_compensation_steps", ctypes.c_int),
     ]
 
 
@@ -154,6 +161,14 @@ def _config_struct() -> UiMpcConfig:
     config.disturbance_leak_time_constant = float(mpc_config.DISTURBANCE_LEAK_TIME_CONSTANT)
     config.base_motion_time_constant = float(mpc_config.BASE_MOTION_TIME_CONSTANT)
     config.angular_velocity_limit = float(mpc_config.ANGULAR_VELOCITY_LIMIT)
+    config.notch_enable = int(bool(mpc_config.NOTCH_ENABLE))
+    config.notch_on_measurement = int(bool(mpc_config.NOTCH_ON_MEASUREMENT))
+    config.notch_on_torque = int(bool(mpc_config.NOTCH_ON_TORQUE))
+    for index, value in enumerate(mpc_config.NOTCH_FREQ_HZ):
+        config.notch_freq_hz[index] = float(value)
+    config.notch_q = float(mpc_config.NOTCH_Q)
+    config.notch_depth_db = float(mpc_config.NOTCH_DEPTH_DB)
+    config.delay_compensation_steps = int(mpc_config.DELAY_COMPENSATION_STEPS)
     return config
 
 

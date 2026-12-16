@@ -9,6 +9,7 @@ from __future__ import annotations
 import abc
 import math
 import sys
+from collections import deque
 from pathlib import Path
 
 import numpy as np
@@ -37,6 +38,11 @@ def target_bounds() -> list[tuple[float, float]]:
     return bounds
 
 
+def wrap_big_yaw(angle: float) -> float:
+    """大 yaw 是连续旋转关节，控制前把编码器角归一到 [-π, π)。"""
+    return (float(angle) + math.pi) % (2.0 * math.pi) - math.pi
+
+
 def state_from(observation: dict):
     return gd.make_state(np.asarray(observation["angle"], dtype=float),
                          np.asarray(observation["velocity"], dtype=float))
@@ -52,6 +58,51 @@ def scenario_from(observation: dict):
         yaw_acceleration=float(observation["base_yaw_acceleration"]),
     )
     return terrain, base
+
+
+class _BiquadNotch:
+    """一个二阶陷波器，按深度与干信号混合；用于抑制辨识出的结构模态频段。"""
+
+    def __init__(self, freq: float, q: float, fs: float, depth_db: float):
+        w0 = 2.0 * math.pi * freq / fs
+        alpha = math.sin(w0) / (2.0 * q)
+        b0, b1, b2 = 1.0, -2.0 * math.cos(w0), 1.0
+        a0, a1, a2 = 1.0 + alpha, -2.0 * math.cos(w0), 1.0 - alpha
+        self.b = np.array([b0 / a0, b1 / a0, b2 / a0])
+        self.a = np.array([1.0, a1 / a0, a2 / a0])
+        self.g = 10.0 ** (depth_db / 20.0)
+        self.z = np.zeros(2)
+
+    def step(self, x: float) -> float:
+        y = self.b[0] * x + self.z[0]
+        self.z[0] = self.b[1] * x - self.a[1] * y + self.z[1]
+        self.z[1] = self.b[2] * x - self.a[2] * y
+        return y + self.g * (x - y)
+
+    def reset(self) -> None:
+        self.z[:] = 0.0
+
+
+class _NotchBank:
+    """三轴各自串联两个结构模态陷波器。"""
+
+    def __init__(self, freqs, q: float, fs: float, depth_db: float):
+        self.filters = [[_BiquadNotch(float(f), q, fs, depth_db) for f in freqs]
+                        for _ in range(3)]
+
+    def step(self, values) -> np.ndarray:
+        result = np.zeros(3)
+        for axis in range(3):
+            value = float(values[axis])
+            for filt in self.filters[axis]:
+                value = filt.step(value)
+            result[axis] = value
+        return result
+
+    def reset(self) -> None:
+        for row in self.filters:
+            for filt in row:
+                filt.reset()
 
 
 class Controller(abc.ABC):
@@ -238,8 +289,29 @@ class MpcController(TargetController):
         self._previous_terrain = None
         self._previous_base = None
         self._previous_command = np.zeros(3)
+        self.delay_compensation_steps = int(mpc_config.DELAY_COMPENSATION_STEPS)
+        if not 0 <= self.delay_compensation_steps <= 8:
+            raise ValueError("DELAY_COMPENSATION_STEPS 必须在 0 到 8 之间")
+        self._command_history = deque([np.zeros(3) for _ in range(8)], maxlen=8)
+        self.notch_enable = bool(mpc_config.NOTCH_ENABLE)
+        self.notch_on_measurement = self.notch_enable and bool(
+            mpc_config.NOTCH_ON_MEASUREMENT)
+        self.notch_on_torque = self.notch_enable and bool(mpc_config.NOTCH_ON_TORQUE)
+        self._notch_angle = (_NotchBank(mpc_config.NOTCH_FREQ_HZ, mpc_config.NOTCH_Q,
+                                       1.0 / self.dt, mpc_config.NOTCH_DEPTH_DB)
+                             if self.notch_on_measurement else None)
+        self._notch_velocity = (_NotchBank(mpc_config.NOTCH_FREQ_HZ, mpc_config.NOTCH_Q,
+                                          1.0 / self.dt, mpc_config.NOTCH_DEPTH_DB)
+                                if self.notch_on_measurement else None)
+        self._notch_torque = (_NotchBank(mpc_config.NOTCH_FREQ_HZ, mpc_config.NOTCH_Q,
+                                         1.0 / self.dt, mpc_config.NOTCH_DEPTH_DB)
+                              if self.notch_on_torque else None)
 
     def reset(self, observation: dict) -> None:
+        observation = dict(observation)
+        wrapped_angle = list(observation["angle"])
+        wrapped_angle[0] = wrap_big_yaw(wrapped_angle[0])
+        observation["angle"] = wrapped_angle
         super().reset(observation)
         self.target[1] = self.lock_angle
         self.mpc.reset()
@@ -254,6 +326,10 @@ class MpcController(TargetController):
         self._previous_terrain = None
         self._previous_base = None
         self._previous_command = np.zeros(3)
+        self._command_history = deque([np.zeros(3) for _ in range(8)], maxlen=8)
+        for bank in (self._notch_angle, self._notch_velocity, self._notch_torque):
+            if bank is not None:
+                bank.reset()
 
     def move_target(self, inputs: list[tuple[int, float]], dt: float) -> None:
         super().move_target([pair for pair in inputs if pair[0] != 1], dt)
@@ -307,12 +383,17 @@ class MpcController(TargetController):
     def command(self, observation: dict, inputs: list[tuple[int, float]],
                 dt: float) -> list[float]:
         self.move_target(inputs, self.dt)
-        angle = np.asarray(observation["angle"], dtype=float)
+        angle = np.asarray(observation["angle"], dtype=float).copy()
+        angle[0] = wrap_big_yaw(angle[0])
         velocity = np.asarray(observation["velocity"], dtype=float)
         terrain, base = scenario_from(observation)
         self._filter_base_motion(base)
         angle3 = angle[[0, 2, 3]]
         velocity3 = velocity[[0, 2, 3]]
+        if self._notch_angle is not None:
+            angle3 = self._notch_angle.step(angle3)
+        if self._notch_velocity is not None:
+            velocity3 = self._notch_velocity.step(velocity3)
         if not self._solver_seeded:
             # 以当前位形的模型静态重力矩初始化冷启动的上一拍力矩，避免启动后力矩从零爬升
             static_state = gd.make_roll_locked_state(angle3, np.zeros(3))
@@ -321,17 +402,37 @@ class MpcController(TargetController):
             self.mpc.set_previous_torque(static_torque)
             self._solver_seeded = True
         self._update_observer(angle3, velocity3, terrain, base)
+        # Smith 型延迟补偿：用已写入且在链路中的最近 D 拍指令把 MPC 初始状态前向预测 D 拍
+        q_init, v_init = angle3, velocity3
+        steps = self.delay_compensation_steps
+        if steps > 0 and self._previous_angle is not None:
+            history = list(self._command_history)
+            if len(history) >= steps:
+                q_predicted = angle3.copy()
+                v_predicted = velocity3.copy()
+                for queued in history[-steps:]:
+                    state = gd.make_roll_locked_state(q_predicted, v_predicted)
+                    prediction = self._context.roll_locked_forward_step(
+                        self.model, self.lock_angle, terrain, base, state,
+                        queued + self.disturbance, self.dt, mpc_config.REFINEMENT)
+                    q_predicted = np.asarray(prediction.angle, dtype=float)
+                    v_predicted = np.asarray(prediction.velocity, dtype=float)
+                q_init, v_init = q_predicted, v_predicted
         target3 = np.asarray([self.target[0], self.target[2], self.target[3]], dtype=float)
         predictions = np.tile(target3, (self.mpc.horizon, 1))
-        torque = self.mpc.command(angle3, velocity3, predictions, terrain, base,
+        torque = self.mpc.command(q_init, v_init, predictions, terrain, base,
                                   torque_offset=self.disturbance)
         torque_limit = np.asarray(mpc_config.TORQUE_LIMIT, dtype=float)
         torque = np.clip(np.asarray(torque, dtype=float), -torque_limit, torque_limit)
+        if self._notch_torque is not None:
+            torque = self._notch_torque.step(torque)
+            torque = np.clip(torque, -torque_limit, torque_limit)
         self._previous_angle = angle3.copy()
         self._previous_velocity = velocity3.copy()
         self._previous_terrain = terrain
         self._previous_base = base
         self._previous_command = torque.copy()
+        self._command_history.append(torque.copy())
         return [float(torque[0]), 0.0, float(torque[1]), float(torque[2])]
 
     @property

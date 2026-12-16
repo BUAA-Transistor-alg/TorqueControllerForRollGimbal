@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -27,6 +28,17 @@ double clamp_value(double value, double lower, double upper) {
     return std::min(std::max(value, lower), upper);
 }
 
+// 大 yaw 为连续旋转关节，编码器角可以超出 ±π；送入模型与目标前归一到 [-π, π)，避免连续旋转后
+// 目标初始化被钳位到边界造成大幅转动。yaw 动力学与重力项对 2π 平移不变。
+double wrap_big_yaw(double angle) {
+    constexpr double pi = 3.14159265358979323846;
+    double wrapped = std::fmod(angle + pi, 2.0 * pi);
+    if (wrapped <= 0.0) {
+        wrapped += 2.0 * pi;
+    }
+    return wrapped - pi;
+}
+
 std::array<double, 3> clamp_target(const std::array<double, 3>& value,
                                    const TcrgUiMpcConfig& config) {
     std::array<double, 3> result{};
@@ -36,6 +48,81 @@ std::array<double, 3> clamp_target(const std::array<double, 3>& value,
     }
     return result;
 }
+
+struct NotchFilter {
+    double b0 = 1.0;
+    double b1 = 0.0;
+    double b2 = 0.0;
+    double a1 = 0.0;
+    double a2 = 0.0;
+    double g = 1.0;
+    double z1 = 0.0;
+    double z2 = 0.0;
+
+    void configure(double frequency, double q, double sample_rate, double depth_db) {
+        const double w0 = 2.0 * 3.14159265358979323846 * frequency / sample_rate;
+        const double alpha = std::sin(w0) / (2.0 * q);
+        const double a0 = 1.0 + alpha;
+        b0 = 1.0 / a0;
+        b1 = -2.0 * std::cos(w0) / a0;
+        b2 = 1.0 / a0;
+        a1 = -2.0 * std::cos(w0) / a0;
+        a2 = (1.0 - alpha) / a0;
+        g = std::pow(10.0, depth_db / 20.0);
+        reset();
+    }
+
+    double step(double x) {
+        const double y = b0 * x + z1;
+        z1 = b1 * x - a1 * y + z2;
+        z2 = b2 * x - a2 * y;
+        return y + g * (x - y);
+    }
+
+    void reset() {
+        z1 = 0.0;
+        z2 = 0.0;
+    }
+};
+
+struct NotchBank {
+    bool enabled = false;
+    NotchFilter filters[3][2];
+
+    void configure(const TcrgUiMpcConfig& config, double sample_rate) {
+        enabled = config.notch_enable != 0;
+        for (int axis = 0; axis < 3; ++axis) {
+            for (int mode = 0; mode < 2; ++mode) {
+                filters[axis][mode].configure(config.notch_freq_hz[mode], config.notch_q,
+                                              sample_rate, config.notch_depth_db);
+            }
+        }
+        reset();
+    }
+
+    std::array<double, 3> step(const std::array<double, 3>& values) {
+        std::array<double, 3> result{};
+        if (!enabled) {
+            return values;
+        }
+        for (int axis = 0; axis < 3; ++axis) {
+            double value = values[static_cast<std::size_t>(axis)];
+            for (int mode = 0; mode < 2; ++mode) {
+                value = filters[axis][mode].step(value);
+            }
+            result[static_cast<std::size_t>(axis)] = value;
+        }
+        return result;
+    }
+
+    void reset() {
+        for (int axis = 0; axis < 3; ++axis) {
+            for (int mode = 0; mode < 2; ++mode) {
+                filters[axis][mode].reset();
+            }
+        }
+    }
+};
 
 bool finite_values(const double* values, int count) {
     for (int index = 0; index < count; ++index) {
@@ -135,6 +222,30 @@ bool valid_config(const TcrgUiMpcConfig& config, std::string& message) {
             return false;
         }
     }
+    if (config.notch_enable != 0) {
+        const double nyquist = 0.5 / config.control_dt;
+        for (int mode = 0; mode < 2; ++mode) {
+            if (!(config.notch_freq_hz[mode] > 0.0) ||
+                !(config.notch_freq_hz[mode] < nyquist) ||
+                !std::isfinite(config.notch_freq_hz[mode])) {
+                message = "结构模态陷波频率必须在 0 与采样奈奎斯特频率之间";
+                return false;
+            }
+        }
+        if (!(config.notch_q > 0.0) || !std::isfinite(config.notch_q)) {
+            message = "结构模态陷波 Q 值必须是正有限值";
+            return false;
+        }
+        if (!std::isfinite(config.notch_depth_db) || config.notch_depth_db > 0.0 ||
+            config.notch_depth_db < -60.0) {
+            message = "结构模态陷波深度必须在 [-60, 0] dB 内";
+            return false;
+        }
+    }
+    if (config.delay_compensation_steps < 0 || config.delay_compensation_steps > 8) {
+        message = "延迟补偿拍数必须在 0 到 8 之间";
+        return false;
+    }
     return true;
 }
 
@@ -183,6 +294,12 @@ struct TcrgUiMpcWorker {
     double filtered_base_yaw_rate = 0.0;
     double filtered_base_yaw_acceleration = 0.0;
     bool base_motion_filter_initialized = false;
+    // 结构模态陷波：测量端角/速度各一组，力矩指令端一组
+    NotchBank measurement_angle_notches;
+    NotchBank measurement_velocity_notches;
+    NotchBank torque_notches;
+    // 最近写入的最终指令（含陷波与限幅）；Smith 延迟补偿与预测轨迹同步使用
+    std::deque<std::array<double, 3>> command_history;
     std::vector<int> prediction_steps;
 };
 
@@ -272,6 +389,13 @@ bool handle_reset(TcrgUiMpcWorker* worker, const TcrgRobotObservation& observati
     worker->observer_residual = {0.0, 0.0, 0.0};
     worker->have_previous_state = false;
     worker->base_motion_filter_initialized = false;
+    worker->measurement_angle_notches.reset();
+    worker->measurement_velocity_notches.reset();
+    worker->torque_notches.reset();
+    worker->command_history.clear();
+    for (int index = 0; index < 8; ++index) {
+        worker->command_history.push_back({0.0, 0.0, 0.0});
+    }
     tcrg_roll_locked_mpc_reset(worker->solver);
     if (!seed_static_torque(worker, observation)) {
         return false;
@@ -388,6 +512,7 @@ void control_loop(TcrgUiMpcWorker* worker) {
             write_zero_torque(worker);
             break;
         }
+        observation.angle[0] = wrap_big_yaw(observation.angle[0]);
         double peak_velocity = 0.0;
         for (int joint = 0; joint < 4; ++joint) {
             peak_velocity = std::max(peak_velocity, std::fabs(observation.velocity[joint]));
@@ -404,6 +529,7 @@ void control_loop(TcrgUiMpcWorker* worker) {
                 write_zero_torque(worker);
                 break;
             }
+            observation.angle[0] = wrap_big_yaw(observation.angle[0]);
             if (!handle_reset(worker, observation)) {
                 worker_error(worker, std::string("复位后静态力矩初始化失败：") + tcrg_last_error());
                 write_zero_torque(worker);
@@ -443,9 +569,20 @@ void control_loop(TcrgUiMpcWorker* worker) {
         const TcrgBaseState base{{0.0, 0.0, 0.0}, observation.base_yaw,
                                  worker->filtered_base_yaw_rate,
                                  worker->filtered_base_yaw_acceleration};
-        const TcrgRollLockedState initial{
-            {observation.angle[0], observation.angle[2], observation.angle[3]},
-            {observation.velocity[0], observation.velocity[2], observation.velocity[3]}};
+        // 结构模态陷波：测量角与速度先经过陷波，再送入扰动观测器与 MPC；原始值仍用于保护与日志
+        const std::array<double, 3> measurement_angle{
+            observation.angle[0], observation.angle[2], observation.angle[3]};
+        const std::array<double, 3> measurement_velocity{
+            observation.velocity[0], observation.velocity[2], observation.velocity[3]};
+        const std::array<double, 3> control_angle =
+            worker->measurement_angle_notches.step(measurement_angle);
+        const std::array<double, 3> control_velocity =
+            worker->measurement_velocity_notches.step(measurement_velocity);
+        TcrgRollLockedState initial{};
+        for (int index = 0; index < 3; ++index) {
+            initial.angle[index] = control_angle[static_cast<std::size_t>(index)];
+            initial.velocity[index] = control_velocity[static_cast<std::size_t>(index)];
+        }
 
         // 扰动观测器：用上一拍状态、上一拍施加力矩与当前测量速度更新常数输入扰动。
         // 使用 worker 自己写入的上一拍指令：MCU 回读存在额外帧延迟，直接使用回读会把执行延迟
@@ -472,9 +609,9 @@ void control_loop(TcrgUiMpcWorker* worker) {
             }
             std::array<double, 3> residual{};
             std::array<double, 3> acceleration{};
-            const double measured_velocity[3] = {observation.velocity[0],
-                                                 observation.velocity[2],
-                                                 observation.velocity[3]};
+            const double measured_velocity[3] = {control_velocity[0],
+                                                 control_velocity[1],
+                                                 control_velocity[2]};
             for (int index = 0; index < 3; ++index) {
                 residual[index] = measured_velocity[index] - predicted.velocity[index];
                 acceleration[index] = residual[index] / measured_dt;
@@ -522,6 +659,46 @@ void control_loop(TcrgUiMpcWorker* worker) {
             worker->observer_residual = residual;
         }
 
+        // Smith 型延迟补偿：用最近写入且仍在执行链路中的 D 拍最终指令与 d_hat 将 MPC 初始状态
+        // 前向预测 D 拍，使求解器第一拍力矩的作用时刻与真实执行时刻一致；d_hat 观测器与目标不变
+        TcrgRollLockedState mpc_initial = initial;
+        {
+            const int delay_steps = worker->config.delay_compensation_steps;
+            bool smith_failed = false;
+            if (delay_steps > 0 && worker->have_previous_state && measured_dt > 1.0e-6 &&
+                worker->command_history.size() >= static_cast<std::size_t>(delay_steps)) {
+                TcrgRollLockedState predicted = initial;
+                const std::size_t first =
+                    worker->command_history.size() - static_cast<std::size_t>(delay_steps);
+                for (std::size_t index = first; index < worker->command_history.size(); ++index) {
+                    double effective[3] = {0.0, 0.0, 0.0};
+                    for (int joint = 0; joint < 3; ++joint) {
+                        effective[joint] =
+                            worker->command_history[index][static_cast<std::size_t>(joint)] +
+                            worker->disturbance[joint];
+                    }
+                    TcrgRollLockedState next_state{};
+                    if (tcrg_roll_locked_forward_step(
+                            worker->context, &worker->model, worker->locked_angle, &terrain,
+                            &base, &predicted, effective, measured_dt,
+                            worker->config.refinement, &next_state) != 0) {
+                        worker_error(worker,
+                                     std::string("延迟补偿预测失败：") + tcrg_last_error());
+                        write_zero_torque(worker);
+                        smith_failed = true;
+                        break;
+                    }
+                    predicted = next_state;
+                }
+                if (!smith_failed) {
+                    mpc_initial = predicted;
+                }
+            }
+            if (smith_failed) {
+                break;
+            }
+        }
+
         // 预测目标：当前目标在预测区间内保持常值
         const int horizon = worker->config.horizon;
         std::vector<double> predictions(static_cast<std::size_t>(horizon) * 3, 0.0);
@@ -535,7 +712,7 @@ void control_loop(TcrgUiMpcWorker* worker) {
                                          worker->disturbance[2]};
         double torque3[3] = {0.0, 0.0, 0.0};
         TcrgMpcInfo info{};
-        if (tcrg_roll_locked_mpc_solve_offset(worker->solver, &terrain, &base, &initial,
+        if (tcrg_roll_locked_mpc_solve_offset(worker->solver, &terrain, &base, &mpc_initial,
                                               predictions.data(), nullptr, torque_offset,
                                               torque3, &info) != 0) {
             worker_error(worker, std::string("MPC 求解失败：") + tcrg_last_error());
@@ -546,8 +723,17 @@ void control_loop(TcrgUiMpcWorker* worker) {
             torque3[index] = clamp_value(torque3[index], -worker->config.torque_limit[index],
                                          worker->config.torque_limit[index]);
         }
+        {
+            std::array<double, 3> value{torque3[0], torque3[1], torque3[2]};
+            value = worker->torque_notches.step(value);
+            for (int index = 0; index < 3; ++index) {
+                torque3[index] = clamp_value(value[static_cast<std::size_t>(index)],
+                                             -worker->config.torque_limit[index],
+                                             worker->config.torque_limit[index]);
+            }
+        }
 
-        // 记录当前解的预测轨迹：按求解器给出的施加力矩序列加扰动做前向仿真
+        // 记录当前解的预测轨迹：按求解器给出的施加力矩序列（经过相同的力矩陷波与限幅）加扰动做前向仿真
         std::vector<std::array<double, 3>> predicted(worker->prediction_steps.size());
         if (worker->log.is_open()) {
             std::vector<double> commands(static_cast<std::size_t>(horizon) * 3, 0.0);
@@ -557,14 +743,44 @@ void control_loop(TcrgUiMpcWorker* worker) {
                 break;
             }
             TcrgRollLockedState predicted_state = initial;
+            NotchBank future_torque_notches = worker->torque_notches;
+            // 预测区间前 D 步由已写入且仍在链路中的指令驱动，之后才是当前解序列；与真实延迟一致
+            const int pipeline_steps = std::min(
+                worker->config.delay_compensation_steps,
+                static_cast<int>(worker->command_history.size()));
+            const std::size_t pipeline_first =
+                worker->command_history.size() - static_cast<std::size_t>(pipeline_steps);
             std::size_t next_prediction = 0;
             bool prediction_failed = false;
             for (int step = 1; step <= horizon && next_prediction < predicted.size(); ++step) {
                 double effective[3] = {0.0, 0.0, 0.0};
-                for (int joint = 0; joint < 3; ++joint) {
-                    effective[joint] =
-                        commands[static_cast<std::size_t>((step - 1) * 3 + joint)] +
-                        torque_offset[joint];
+                std::array<double, 3> command{};
+                if (step <= pipeline_steps) {
+                    command = worker->command_history[pipeline_first +
+                                                      static_cast<std::size_t>(step - 1)];
+                    for (int joint = 0; joint < 3; ++joint) {
+                        effective[joint] =
+                            command[static_cast<std::size_t>(joint)] + torque_offset[joint];
+                    }
+                } else if (step == pipeline_steps + 1) {
+                    // 当前解第一拍已在当前周期完成陷波与限幅，直接使用最终指令
+                    for (int joint = 0; joint < 3; ++joint) {
+                        effective[joint] = torque3[joint] + torque_offset[joint];
+                    }
+                } else {
+                    const int solution_step = step - pipeline_steps - 1;
+                    for (int joint = 0; joint < 3; ++joint) {
+                        command[static_cast<std::size_t>(joint)] =
+                            commands[static_cast<std::size_t>(solution_step * 3 + joint)];
+                    }
+                    command = future_torque_notches.step(command);
+                    for (int joint = 0; joint < 3; ++joint) {
+                        const double value = clamp_value(
+                            command[static_cast<std::size_t>(joint)],
+                            -worker->config.torque_limit[joint],
+                            worker->config.torque_limit[joint]);
+                        effective[joint] = value + torque_offset[joint];
+                    }
                 }
                 TcrgRollLockedState next_state{};
                 if (tcrg_roll_locked_forward_step(
@@ -613,14 +829,17 @@ void control_loop(TcrgUiMpcWorker* worker) {
                       worker->filtered_base_yaw_acceleration);
 
         // 保存本拍观测与场景，供下一拍扰动观测器使用
-        worker->previous_angle = {observation.angle[0], observation.angle[2],
-                                  observation.angle[3]};
-        worker->previous_velocity = {observation.velocity[0], observation.velocity[2],
-                                     observation.velocity[3]};
+        worker->previous_angle = {control_angle[0], control_angle[1], control_angle[2]};
+        worker->previous_velocity = {control_velocity[0], control_velocity[1],
+                                     control_velocity[2]};
         worker->previous_terrain = terrain;
         worker->previous_base = base;
         worker->previous_command = {torque3[0], torque3[1], torque3[2]};
         worker->have_previous_state = true;
+        worker->command_history.push_back({torque3[0], torque3[1], torque3[2]});
+        if (worker->command_history.size() > 8) {
+            worker->command_history.pop_front();
+        }
 
         const auto after = std::chrono::steady_clock::now();
         if (next_tick + period < after) {
@@ -666,6 +885,21 @@ TcrgUiMpcWorker* tcrg_ui_mpc_worker_create(const TcrgModel* model,
     TcrgUiMpcWorker* worker = new TcrgUiMpcWorker();
     worker->config = *config;
     worker->model = *model;
+    {
+        const double sample_rate = 1.0 / worker->config.control_dt;
+        TcrgUiMpcConfig measurement_config = worker->config;
+        measurement_config.notch_enable =
+            worker->config.notch_enable != 0 && worker->config.notch_on_measurement != 0;
+        worker->measurement_angle_notches.configure(measurement_config, sample_rate);
+        worker->measurement_velocity_notches.configure(measurement_config, sample_rate);
+        TcrgUiMpcConfig torque_config = worker->config;
+        torque_config.notch_enable =
+            worker->config.notch_enable != 0 && worker->config.notch_on_torque != 0;
+        worker->torque_notches.configure(torque_config, sample_rate);
+        for (int index = 0; index < 8; ++index) {
+            worker->command_history.push_back({0.0, 0.0, 0.0});
+        }
+    }
     for (int index = 0; index < 3; ++index) {
         worker->directions[static_cast<std::size_t>(index)].store(0);
     }
@@ -705,6 +939,7 @@ TcrgUiMpcWorker* tcrg_ui_mpc_worker_create(const TcrgModel* model,
             throw std::runtime_error(std::string("roll 固定后读取初始状态失败：") +
                                      tcrg_robot_ipc_last_error());
         }
+        observation.angle[0] = wrap_big_yaw(observation.angle[0]);
         worker->locked_angle = locked_angle;
         worker->config.lock_angle = locked_angle;
         build_prediction_steps(worker);

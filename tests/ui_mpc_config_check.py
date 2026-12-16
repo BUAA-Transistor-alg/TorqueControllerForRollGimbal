@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT / "python" / "visualization"))
 
 import gimbal_dynamics as gd
 from controllers import MpcController
+from cpp_mpc import _config_struct
 from mpc import ui_mpc_config as config
 
 EXPECTED_NAMES = {
@@ -20,6 +21,8 @@ EXPECTED_NAMES = {
     "LIMIT_WEIGHTS", "TARGET_BOUNDS", "LIMIT_MARGIN",
     "DISTURBANCE_TIME_CONSTANT", "DISTURBANCE_LIMIT", "DISTURBANCE_INCREMENT_LIMIT",
     "DISTURBANCE_LEAK_TIME_CONSTANT", "BASE_MOTION_TIME_CONSTANT", "ANGULAR_VELOCITY_LIMIT",
+    "NOTCH_ENABLE", "NOTCH_FREQ_HZ", "NOTCH_Q", "NOTCH_DEPTH_DB", "NOTCH_ON_MEASUREMENT",
+    "NOTCH_ON_TORQUE", "DELAY_COMPENSATION_STEPS",
 }
 
 
@@ -84,6 +87,26 @@ def main() -> None:
         if not (np.allclose(controller.disturbance, 0.0)
                 and np.allclose(controller.observer_residual, 0.0)):
             raise RuntimeError("扰动观测器初始状态不是零")
+        if controller.notch_enable != config.NOTCH_ENABLE:
+            raise RuntimeError("结构模态陷波开关没有取配置")
+        if controller.notch_on_measurement != bool(config.NOTCH_ENABLE and config.NOTCH_ON_MEASUREMENT):
+            raise RuntimeError("测量陷波开关没有取配置")
+        if controller.notch_on_torque != bool(config.NOTCH_ENABLE and config.NOTCH_ON_TORQUE):
+            raise RuntimeError("力矩陷波开关没有取配置")
+        if (controller._notch_angle is not None
+                and len(controller._notch_angle.filters[0]) != len(config.NOTCH_FREQ_HZ)):
+            raise RuntimeError("结构模态陷波阶数没有取配置")
+        if controller.delay_compensation_steps != config.DELAY_COMPENSATION_STEPS:
+            raise RuntimeError("Smith 延迟补偿拍数没有取配置")
+        struct = _config_struct()
+        if (struct.notch_enable != int(bool(config.NOTCH_ENABLE))
+                or struct.notch_on_measurement != int(bool(config.NOTCH_ON_MEASUREMENT))
+                or struct.notch_on_torque != int(bool(config.NOTCH_ON_TORQUE))
+                or struct.delay_compensation_steps != int(config.DELAY_COMPENSATION_STEPS)
+                or not np.allclose(list(struct.notch_freq_hz), config.NOTCH_FREQ_HZ)
+                or abs(struct.notch_q - float(config.NOTCH_Q)) > 1e-12
+                or abs(struct.notch_depth_db - float(config.NOTCH_DEPTH_DB)) > 1e-12):
+            raise RuntimeError("C++ 配置结构的陷波或延迟补偿字段没有取配置")
     finally:
         controller.close()
     print("界面默认 MPC 配置校验通过：全部参数来自 mpc.ui_mpc_config，不含积分、偏置与高低目标切换")
