@@ -1,0 +1,90 @@
+#pragma once
+
+#include "gimbal_control/limit_flags.h"
+#include "gimbal_control/trajectory.hpp"
+#include "serial_comm/SerialCommTypes.hpp"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+namespace tcrg::control {
+
+struct MpcFeedback {
+    struct Mcu {
+        double receive_time{};  // CLOCK_MONOTONIC 秒
+        // 原始反馈顺序为大 yaw、roll、小 yaw、pitch，单位依次为 rad、rad/s、N·m、℃。
+        std::array<double, 4> angle{}, velocity{}, torque{};
+        std::array<int, 4> temperature{};
+        bool roll_torque_mode{};
+        double roll_command{};
+    } mcu;
+    struct Imu {
+        double receive_time{};  // CLOCK_MONOTONIC 秒
+        double euler_yaw{}, euler_pitch{}, euler_roll{};  // ZXY，rad
+        double gx{}, gy{}, gz{};  // 头部本体坐标，rad/s
+    } imu;
+    double server_time{};
+    // 本次控制采样或只读更新取得的完整 vis_get_all_info 快照，按值保存。
+    bcl::serial_comm::AllInfo all_info{};
+};
+
+struct MpcSolution {
+    std::uint64_t frame_id{};       // 已完成的解算帧，从 1 开始
+    std::uint64_t sequence_id{};    // 0 表示保持启动位置
+    std::uint64_t offset_ticks{};   // 序列起点到当前帧的 5 ms 步数，末点保持时停止递增
+    std::uint64_t completed_ns{};   // CLOCK_MONOTONIC 纳秒
+    double server_time{};           // 本次控制使用的反馈时间，仿真为 0
+    Axes angle{}, velocity{}, torque{};  // 解算使用的关节状态及本次指令，三轴顺序
+    Samples control_targets{};      // 实际控制输入，未来 5、10、…、200 ms
+    Trajectory target_window{};     // 与预测同一组时刻，未来 10、20、…、200 ms
+    Trajectory predicted_angle{};
+    std::uint32_t limit_flags{};    // 本帧告警，位定义见 TCRG_UI_LIMIT_*
+};
+
+enum class MpcState { Idle, Starting, Active, Releasing, ReadOnly, Stopped, Failed };
+enum class Handover { NotAcquired, InControl, Confirmed, Unconfirmed };
+
+struct MpcSnapshot {
+    MpcState state = MpcState::Idle;
+    Handover handover = Handover::NotAcquired;
+    bool simulated = false;
+    double frequency_hz{};  // 最近至多 200 个完整解算间隔，首帧及停止后为 0
+    std::uint32_t limits_seen{};  // 本次运行累计的运动告警
+    std::optional<MpcFeedback> feedback;  // 只读期间继续刷新，失联或仿真时为空
+    std::optional<MpcSolution> solution;  // 最近一次完整解算，首帧之前为空
+    std::string message;
+};
+
+namespace detail { class MpcSession; }
+
+// 每个对象只启动一次。提交、读取和停止可并发。析构前应结束其他调用方的访问。
+class MpcController {
+public:
+    MpcController();
+    ~MpcController();
+    MpcController(const MpcController&) = delete;
+    MpcController& operator=(const MpcController&) = delete;
+
+    // start 会请求实机控制权。初始检查和控制均在独立线程内进行。
+    void start(std::string device = "/bcl_serial_comm");
+    void start_simulation(Axes initial = {});  // 三轴前向动力学，不访问设备
+
+    // 每行一个三轴绝对角（rad），点间隔 10 ms。下次取目标时从首点开始。
+    // 可在启动前提交。成功返回新序号，停止接收时返回 0，非法参数抛出 invalid_argument。
+    std::uint64_t set_targets(std::vector<Axes> points);
+    // 每轴至少一个点。较短的轴独立保持末点。
+    std::uint64_t set_targets(const std::vector<double>& big_yaw,
+                              const std::vector<double>& small_yaw,
+                              const std::vector<double>& pitch);
+
+    MpcSnapshot latest() const;  // 立即复制最近一次发布的数据
+    MpcSnapshot stop();          // 请求交还并等待线程结束，可重复调用
+
+private:
+    std::unique_ptr<detail::MpcSession> session_;
+};
+
+}  // namespace tcrg::control

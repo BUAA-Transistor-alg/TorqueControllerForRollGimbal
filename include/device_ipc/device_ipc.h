@@ -45,18 +45,75 @@ int tcrg_device_ipc_set_tilt_time_constant(TcrgDevice* device, double seconds);
 // 设置底盘 yaw 角 EKF 滤波的时间常数（秒），必须为有限正值；失败返回非 0
 int tcrg_device_ipc_set_yaw_time_constant(TcrgDevice* device, double seconds);
 
-// 开启 roll 固定模式并指定固定角度（rad）：该关节角不参与一致性吸收，输出等于指定值；
-// 之后 tcrg_device_ipc_write_torque 把 roll 力矩分量置零，直到关闭该模式
+// 开启 roll 固定模式并指定固定角度（rad），仅影响姿态估计。
 int tcrg_device_ipc_set_roll_lock(TcrgDevice* device, double roll_angle);
 
-// 关闭 roll 固定模式，恢复 roll 力矩分量写入
+// 关闭姿态估计中的固定角度约束。机械锁定的 roll 仍然只输出零力矩。
 int tcrg_device_ipc_clear_roll_lock(TcrgDevice* device);
+
+// 使用这台机械锁定云台的实测标定，清除旧姿态历史。默认关闭，三轴预览启用。
+int tcrg_device_ipc_set_field_calibration(TcrgDevice* device, int enabled);
+
+typedef struct TcrgMotorFeedback {
+    double angle[4];
+    double velocity[4];
+    double last_write_time;
+    double roll_command;
+    int temperature[4];
+    int roll_torque_mode;
+    int host_control;
+    int capture_active;
+    double head_pitch;
+    double head_roll;
+    double head_pitch_rate;
+} TcrgMotorFeedback;
+
+// 读取上一次 update 对应的电机原始快照，不重复采样。
+int tcrg_device_ipc_motor_feedback(TcrgDevice* device, TcrgMotorFeedback* feedback);
+
+// 标定前的头部 IMU 欧拉角（rad）和本体陀螺角速度（rad/s），来自同一次 update。
+typedef struct TcrgImuFeedback {
+    double receive_time;  // CLOCK_MONOTONIC 秒
+    double euler_yaw, euler_pitch, euler_roll;
+    double gx, gy, gz;
+} TcrgImuFeedback;
+int tcrg_device_ipc_imu_feedback(const TcrgDevice* device, TcrgImuFeedback* feedback);
+
+// 将小 yaw、pitch 交还电控保持，使用与串口服务空闲状态相同的模式。
+int tcrg_device_ipc_release(TcrgDevice* device);
 
 // 读取一帧观测并反解；服务端未就绪、数据超时或包含非有限值时返回非 0
 int tcrg_device_ipc_update(TcrgDevice* device, TcrgDeviceObservation* observation);
 
-// 写入四个轴的纯力矩控制；roll 固定模式下 roll 分量被置零；其余字段回写最近一次读到的快照值
+// 设备未接受写入或反馈超限。参数错误和无效的计算力矩分别返回 1、2。
+enum { TCRG_DEVICE_WRITE_REJECTED = 3, TCRG_DEVICE_WRITE_LIMIT = 4 };
+
+// 写入大 yaw、roll、小 yaw、pitch 四个分量，roll 始终强制为纯力矩零输出。
+// 首次写入前应先更新快照。只允许一个写入句柄，读取不受限制。
 int tcrg_device_ipc_write_torque(TcrgDevice* device, const double torque[4]);
+
+// 仅在已经成功发送首条力矩后生效。原有超速接口仍要求原始编码器处于行程内。
+int tcrg_device_ipc_write_torque_warn_overspeed(TcrgDevice* device, const double torque[4], int* overspeed);
+
+// 接管后只放宽运动读数。roll 的模式、零指令和力矩回读始终单独检查。
+enum {
+    TCRG_DEVICE_WARN_SPEED = 1,
+    TCRG_DEVICE_WARN_SMALL_YAW = 2,
+    TCRG_DEVICE_WARN_PITCH = 4,
+    TCRG_DEVICE_WARN_ROLL_ANGLE = 8,
+    TCRG_DEVICE_WARN_ROLL_SPEED = 16,
+    TCRG_DEVICE_WARN_MOTION = TCRG_DEVICE_WARN_SPEED | TCRG_DEVICE_WARN_SMALL_YAW | TCRG_DEVICE_WARN_PITCH |
+                              TCRG_DEVICE_WARN_ROLL_ANGLE | TCRG_DEVICE_WARN_ROLL_SPEED
+};
+int tcrg_device_ipc_write_torque_warn_motion(TcrgDevice* device, const double torque[4], int* warnings);
+
+// 取发送前同一帧的原始读数，避免短暂的 roll 异常在下次控制采样前消失。
+typedef struct TcrgDeviceWriteReview {
+    int warnings;
+    double roll_angle;
+    double roll_speed;
+} TcrgDeviceWriteReview;
+int tcrg_device_ipc_write_torque_review_motion(TcrgDevice* device, const double torque[4], TcrgDeviceWriteReview* review);
 
 // 最近一次失败的说明
 const char* tcrg_device_ipc_last_error(void);

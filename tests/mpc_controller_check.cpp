@@ -1,0 +1,277 @@
+#include "gimbal_control/mpc_controller.hpp"
+#include "device_ipc/field_calibration.hpp"
+#include "mpc_session.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <future>
+#include <stdexcept>
+#include <thread>
+
+using namespace tcrg::control;
+using namespace std::chrono_literals;
+
+namespace {
+void check(bool condition, const char* text) {
+    if (!condition) throw std::runtime_error(text);
+}
+
+template<class F>
+void invalid(F call) {
+    try { call(); }
+    catch (const std::invalid_argument&) { return; }
+    throw std::runtime_error("接收了非法输入");
+}
+
+template<class F>
+MpcSnapshot wait_for(const MpcController& controller, F ready) {
+    const auto deadline = std::chrono::steady_clock::now()+4s;
+    do {
+        auto snapshot = controller.latest();
+        if (snapshot.state == MpcState::Failed) throw std::runtime_error(snapshot.message);
+        if (ready(snapshot)) return snapshot;
+        std::this_thread::sleep_for(1ms);
+    } while (std::chrono::steady_clock::now() < deadline);
+    throw std::runtime_error("未等到预期的异步状态");
+}
+
+void check_targets() {
+    detail::TargetSequence sequence;
+    const Axes initial{.7, .3, -.1};
+    const auto hold = sequence.sample(initial, .7);
+    check(!hold.sequence && hold.points.front() == initial && hold.points.back() == initial, "启动保持错误");
+    std::uint64_t last_id = 0;
+    for (int count : {1, 2, 19, 20, 21, 67, 1201}) {
+        std::vector<Axes> input;
+        const double turn = 2.*std::acos(-1.);
+        for (int i = 0; i < count; ++i) input.push_back({std::remainder(3.13+.014*i, turn), .0001*i, -.0002*i});
+        const auto id = sequence.replace(input);
+        check(id == ++last_id, "替换未分配新序号");
+        for (int offset = 0; offset < 2*count + 12; ++offset) {
+            const auto window = sequence.sample(initial, 3.13+.007*offset);
+            check(window.sequence == id && window.offset == static_cast<unsigned>(std::min(offset, 2*count-1)),
+                  "序列起点或步数错误");
+            for (int i = 0; i < kSteps; ++i) {
+                const auto t = std::clamp(.5*(offset+i-1), 0., count-1.);
+                const auto& q = window.points[i];
+                check(std::abs(q[0]-(3.13+.014*t)) < 1.e-10 && std::abs(q[1]-.0001*t) < 1.e-12 &&
+                      std::abs(q[2]+.0002*t) < 1.e-12, "半步插值、圈数展开或末点复制错误");
+            }
+            if (offset+kSteps >= 2*count) check(window.rolling < 0, "终点仍在外推");
+        }
+    }
+    const double yaw = 4.*std::acos(-1.)+.01;
+    sequence.replace({{0., 0., 0.}, {.001, .01, -.02}});
+    check(std::abs(sequence.sample(initial, yaw).points[0][0] - (yaw-.01)) < 1.e-12, "替换时丢失圈数");
+    const auto id = sequence.replace({{.3, .2, -.1}, {.4, .3, -.2}});
+    invalid([&] { sequence.replace({{.2, 0., .01}, {0., 0., std::nan("")}}); });
+    const auto frame = sequence.sample(initial, .3);
+    check(frame.sequence == id && !frame.offset && frame.points[0] == Axes{.3, .2, -.1} &&
+          frame.points[1] == frame.points[0] && frame.points[3] == Axes{.4, .3, -.2}, "新目标未从第一点开始");
+}
+
+void check_feedback_copy() {
+    // 直接对 BirdCamLink 的原生结构验证六组字段的复制和快照的生命周期。
+    bcl::serial_comm::AllInfo info{};
+    info.send_data.axes.roll_mode = bcl::com::mcu::AXIS_MODE_TORQUE_ONLY;
+    info.send_data.platform_drive.displacement_target_velocity_x = .25f;
+    info.mcu_data.yaw_big_position = 12.125;
+    info.mcu_data.pitch_torque = .75f;
+    info.mcu_data.focus_distance = 8.5f;
+    info.mcu_data.reserved_telemetry[165] = 0xa5;
+    info.imu_data.euler_pitch = -.125;
+    info.imu_data.ax = 1.25f;
+    info.imu_data.dt_one_tenth_ms = 33;
+    info.vis_to_nav.targets[bcl::serial_comm::kTargetCount - 1].bird_z = 3.5f;
+    info.nav_to_vision.predicted[bcl::serial_comm::kPredictionPointCount - 1].velocity[2] = -1.5f;
+    info.server_info = {10., 299., 9.997, 9.998, 9.996, 9.995};
+
+    detail::MpcSession session;
+    session.publish({}, {}, {}, {}, detail::make_feedback(info), 0);
+    const auto saved = session.latest();
+    check(saved.state == MpcState::Active && saved.feedback && saved.solution &&
+          saved.solution->server_time == saved.feedback->all_info.server_info.timestamp,
+          "控制解算与串口快照的时间戳不一致");
+    session.finish(MpcState::ReadOnly, Handover::Confirmed, {});
+    info = {};
+    info.server_info.timestamp = 11.;
+    session.observe(detail::make_feedback(info));
+    const auto updated = session.latest();
+    check(updated.state == MpcState::ReadOnly && updated.feedback && updated.solution &&
+          updated.feedback->all_info.server_info.timestamp == 11. && updated.solution->server_time == 10.,
+          "只读更新没有保留原解算或刷新完整快照");
+    const auto& feedback = *saved.feedback;
+    const auto& all = feedback.all_info;
+    check(all.send_data.platform_drive.displacement_target_velocity_x == .25f && feedback.mcu.roll_torque_mode &&
+          all.mcu_data.focus_distance == 8.5f && all.mcu_data.reserved_telemetry[165] == 0xa5 &&
+          all.imu_data.ax == 1.25f && all.imu_data.dt_one_tenth_ms == 33 &&
+          all.vis_to_nav.targets[bcl::serial_comm::kTargetCount - 1].bird_z == 3.5f &&
+          all.nav_to_vision.predicted[bcl::serial_comm::kPredictionPointCount - 1].velocity[2] == -1.5f &&
+          all.server_info.send_rate_hz == 299. && all.server_info.last_nav_write_time == 9.995,
+          "串口服务快照中的数据缺失或被后续采样覆盖");
+    check(feedback.server_time == 10. && feedback.server_time == all.server_info.timestamp &&
+          feedback.mcu.receive_time == all.server_info.last_mcu_receive_time &&
+          feedback.imu.receive_time == all.server_info.last_imu_receive_time &&
+          feedback.mcu.angle[0] == all.mcu_data.yaw_big_position && feedback.mcu.torque[3] == all.mcu_data.pitch_torque &&
+          feedback.imu.euler_pitch == all.imu_data.euler_pitch, "原有反馈字段与完整串口快照不一致");
+    session.observe(std::nullopt);
+    check(!session.latest().feedback, "反馈失效后仍在发布旧串口快照");
+}
+
+void check_frequency() {
+    detail::SolveRate rate;
+    std::uint64_t stamp = 1000000000;
+    check(rate.record(stamp) == 0., "首帧报告了频率");
+    for (int i = 0; i < 200; ++i) check(rate.record(stamp += 5000000) == 200., "稳定频率计算错误");
+    for (int i = 1; i <= 200; ++i) {
+        const auto measured = rate.record(stamp += 10000000);
+        check(std::abs(measured - 200./(1.+.005*i)) < 1.e-10, "旧时间戳未逐帧移出窗口");
+    }
+}
+
+void check_thread() {
+    MpcController controller;
+    check(controller.latest().state == MpcState::Idle && !controller.latest().solution, "初始状态错误");
+    invalid([&] { controller.start("relative"); });
+    invalid([&] { controller.set_targets({}); });
+    invalid([&] { controller.set_targets({}, {0.}, {0.}); });
+    invalid([&] { controller.set_targets({{0., 1., -.1}}); });
+    invalid([&] { controller.set_targets({{0., .1, .154}}); });
+    invalid([&] { controller.set_targets({{3.15, .1, 0.}}); });
+    const Axes initial{-.1, .02, -.12};
+    std::vector<Axes> path;
+    for (int i = 0; i < 80; ++i) path.push_back({-.1+.002*i, .02-.001*i, -.12+.0008*i});
+    const auto id = controller.set_targets(path);
+    controller.start_simulation(initial);
+    const auto first = wait_for(controller, [](const auto& s) { return s.solution && s.solution->frame_id >= 12; });
+    check(first.simulated && !first.feedback && first.state == MpcState::Active && first.solution->sequence_id == id,
+          "仿真状态或序列号错误");
+
+    // 从相同初态独立推进动力学，逐点核对异步发布的求解结果及其目标窗口。
+    std::unique_ptr<TcrgContext, decltype(&tcrg_context_destroy)> context(tcrg_context_create(1), tcrg_context_destroy);
+    check(context != nullptr, "创建动力学上下文失败");
+    Scene scene{context.get(), &detail::field_model(), tcrg::device::kCalibratedRoll, {}, {}};
+    TcrgRollLockedState x{};
+    std::copy(initial.begin(), initial.end(), x.angle);
+    Axes zero{}, applied{};
+    check(tcrg_roll_locked_inverse_dynamics(context.get(), scene.model, scene.roll, &scene.terrain, &scene.base,
+                                           &x, zero.data(), applied.data()) == 0, "静态力矩错误");
+    PreviewServo servo;
+    servo.reset(x, applied, detail::field_limits);
+    const auto& solved = *first.solution;
+    for (std::uint64_t n = 0; n < solved.frame_id; ++n) {
+        Samples inputs{};
+        for (int i = 0; i < kSteps; ++i) {
+            const double position = std::clamp(.5*(static_cast<double>(n)+i-1), 0., 79.);
+            const int start = static_cast<int>(position), end = static_cast<int>(std::ceil(position));
+            for (int j = 0; j < 3; ++j) inputs[i][j] = .5*(path[start][j]+path[end][j]);
+        }
+        const int cursor = n + kSteps < 160 ? 0 : -1;
+        const auto command = servo.command(scene, x, inputs, {}, cursor);
+        if (n+1 == solved.frame_id) {
+            check(command == solved.torque && solved.control_targets == inputs, "指令与控制窗口不匹配");
+            check(servo.predict(scene, x, inputs, cursor) == solved.predicted_angle, "预测轨迹与本帧目标或反馈不匹配");
+            for (int i = 0; i < 20; ++i) check(solved.target_window[i] == inputs[2*i+1], "预测时刻目标错误");
+        }
+        TcrgRollLockedState next{};
+        check(tcrg_roll_locked_forward_step(context.get(), scene.model, scene.roll, &scene.terrain, &scene.base,
+                                            &x, applied.data(), kTick, 1, &next) == 0, "前向动力学失败");
+        x = next;
+        applied = command;
+    }
+    const auto replaced = controller.set_targets({.1}, {-.02, -.03}, {-.13, -.14, -.15});
+    const auto held = wait_for(controller, [&](const auto& s) {
+        return s.solution && s.solution->sequence_id == replaced && s.solution->offset_ticks == 5;
+    });
+    for (const auto& q : held.solution->control_targets) check(q == Axes{.1, -.03, -.15}, "各轴末点保持错误");
+    check(first.solution->sequence_id == id && replaced > id, "旧快照被修改");
+    const auto rate = wait_for(controller, [](const auto& s) { return s.solution && s.solution->frame_id > 210; });
+    std::printf("仿真线程完成 %llu 次解算，最近 200 个间隔实测 %.3f Hz\n",
+                static_cast<unsigned long long>(rate.solution->frame_id), rate.frequency_hz);
+    check(rate.frequency_hz > 0. && rate.frequency_hz < 230. && rate.solution->completed_ns > solved.completed_ns,
+          "实测频率或解算时间戳无效");
+    const auto stopped = controller.stop();
+    check(stopped.state == MpcState::Stopped && !stopped.frequency_hz && !controller.set_targets({initial}),
+          "停止后仍接收目标");
+    check(controller.stop().solution->frame_id == stopped.solution->frame_id, "重复停止后仍有解算");
+}
+
+void check_concurrent() {
+    MpcController controller;
+    controller.start_simulation();
+    const auto first = wait_for(controller, [](const auto& s) { return s.solution.has_value(); });
+    check(first.solution->sequence_id == 0 && first.solution->target_window[0] == Axes{}, "无序列时没有保持初始位置");
+    auto reader = [&] {
+        std::uint64_t frame = 0, sequence = 0;
+        do {
+            auto s = controller.latest();
+            if (s.state != MpcState::Active) break;
+            const auto& solution = *s.solution;
+            check(solution.frame_id >= frame && solution.sequence_id >= sequence, "并发快照倒退");
+            frame = solution.frame_id;
+            sequence = solution.sequence_id;
+            const double value = .0001*sequence;
+            for (const auto& row : solution.target_window) check(row == Axes{value, -value, value}, "读取了混合序列");
+            std::this_thread::sleep_for(50us);
+        } while (true);
+        return sequence;
+    };
+    auto a = std::async(std::launch::async, reader);
+    auto b = std::async(std::launch::async, reader);
+    for (int i = 1; i <= 300; ++i) {
+        const double value = .0001*i;
+        check(controller.set_targets({{value, -value, value}}) == static_cast<unsigned>(i), "序列号不连续");
+        std::this_thread::sleep_for(200us);
+    }
+    wait_for(controller, [](const auto& s) { return s.solution->sequence_id == 300; });
+    const auto final = controller.stop();
+    check(a.get() > 0 && b.get() > 0 && final.solution->sequence_id == 300, "未发布最后提交的序列");
+}
+
+void check_unavailable() {
+    MpcController controller;
+    controller.start("/tcrg_mpc_controller_check_absent");
+    const auto state = wait_for(controller, [](const auto& s) { return s.state == MpcState::ReadOnly; });
+    check(!state.simulated && !state.feedback && !state.solution && !state.frequency_hz &&
+          state.handover == Handover::NotAcquired && state.message.find("IPC") != std::string::npos,
+          "未接管时的反馈或状态错误");
+    check(!controller.set_targets({{0., 0., 0.}}), "只读状态仍接收指令");
+    std::this_thread::sleep_for(25ms);
+    check(controller.latest().state == MpcState::ReadOnly, "设备缺失导致线程退出");
+    check(controller.stop().handover == Handover::NotAcquired, "未接管时误报交还成功");
+}
+// 与现场 Python 参数逐项比对，独立的 C++ 安装包运行时不加载 Python。
+void print_field_parameters() {
+    const auto& model = detail::field_model();
+    const auto print_row = [](const auto& row) {
+        for (const auto value : row) std::printf("%.17g\n", value);
+    };
+    print_row(model.mass);
+    for (const auto& row : model.com) print_row(row);
+    for (const auto& row : model.inertia) print_row(row);
+    for (const auto& row : model.joint_offsets) print_row(row);
+    print_row(model.damping);
+    std::printf("%.17g\n", model.gravity);
+    print_row(detail::field_limits.torque);
+    print_row(detail::field_limits.lower);
+    print_row(detail::field_limits.upper);
+    std::printf("%.17g\n%.17g\n%.17g\n%.17g\n%zu\n", detail::field_limits.margin,
+                detail::base_motion_time_constant, detail::angular_velocity_limit, 2*kTick, Trajectory{}.size());
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc == 2 && std::string(argv[1]) == "--field-parameters") {
+        print_field_parameters();
+        return 0;
+    }
+    check(argc == 1, "无效的测试参数");
+    check_targets();
+    check_feedback_copy();
+    check_frequency();
+    check_unavailable();
+    check_thread();
+    check_concurrent();
+}

@@ -5,16 +5,14 @@
 yaw 时间常数可通过 device.set_yaw_time_constant 设置；yaw 角速度与角加速度仍由原始测量
 反解。滤波后的底盘姿态与原始 IMU 姿态之间的失配由修改后的关节角吸收，
 observation["angle"] 是修改后的角度，与底盘姿态正推出的头部姿态和 IMU 姿态在浮点
-精度内一致。roll 固定模式可通过 device.set_roll_lock 指定固定角度，并屏蔽写入的 roll 力矩。
+精度内一致。device.set_roll_lock 指定姿态估计使用的 roll 固定角度。roll 力矩指令始终为零。
 底盘参考点的位置、速度与线加速度暂时为 0，跟踪控制数据坐标定义不同，换算之后实现。
-reset 返回实测值，现场设备不能设置位姿。
+reset 返回实测值，现场设备不能设置位姿。调用 step 时才写入力矩。
 
-用法：
+只读取初值时可以使用以下方式。
 
-    env = FieldGimbalEnv()
-    observation = env.reset()
-    observation = env.step({"torque": [0.0, 0.0, 0.0, 0.0]})
-    env.close()
+    with FieldGimbalEnv() as env:
+        observation = env.reset()
 """
 
 from __future__ import annotations
@@ -31,12 +29,13 @@ import gimbal_dynamics as gd
 import gimbal_env
 from device_ipc import Device, TcrgDeviceObservation
 
-TORQUE_LIMIT = 10.0
+MOTOR_TORQUE_LIMIT = (6.561, 0.0, 2.000, 3.992)
+TORQUE_LIMIT = max(MOTOR_TORQUE_LIMIT)
 SAMPLE_TIMEOUT = 0.5
 
 
 class FieldGimbalEnv(gimbal_env.Environment):
-    """现场设备四自由度云台环境。"""
+    """现场设备云台环境，提供四轴观测和大 yaw、小 yaw、pitch 三轴力矩控制。"""
 
     supports_base_acceleration = False
 
@@ -45,6 +44,9 @@ class FieldGimbalEnv(gimbal_env.Environment):
                  sample_timeout: float = SAMPLE_TIMEOUT):
         self.dt = float(dt)
         self.torque_limit = float(torque_limit)
+        if not np.isfinite(self.torque_limit) or self.torque_limit <= 0:
+            raise ValueError("力矩限幅必须为有限正数")
+        self._limits = np.minimum(MOTOR_TORQUE_LIMIT, self.torque_limit)
         self.device = Device(shm_name, sample_timeout)
         self.context = gd.Context(1)
         self.model = gd.make_model()
@@ -57,8 +59,8 @@ class FieldGimbalEnv(gimbal_env.Environment):
         self._deadline = time.monotonic()
 
     def reset(self, config=None) -> dict:
-        """写入零力矩接管控制权并返回实测初值；config 只为接口兼容而接受。"""
-        self.device.write_torque(np.zeros(4))
+        """释放已有控制权，复位姿态估计并返回实测初值。config 仅用于接口兼容。"""
+        self.device.release()
         self.device.reset()
         frame = self.device.update()
         self._cache_frame(frame)
@@ -73,7 +75,7 @@ class FieldGimbalEnv(gimbal_env.Environment):
             raise ValueError("torque 长度必须为 4")
         if not np.all(np.isfinite(command)):
             raise ValueError("torque 包含非有限值")
-        applied = np.clip(command, -self.torque_limit, self.torque_limit)
+        applied = np.clip(command, -self._limits, self._limits)
         self.device.write_torque(applied)
         self._pace()
         frame = self.device.update()
@@ -103,14 +105,13 @@ class FieldGimbalEnv(gimbal_env.Environment):
                                                         acceleration))
 
     def close(self) -> None:
-        """写入零力矩并释放 Device 与 Context；写入零力矩失败时仍然释放资源。"""
+        """交还控制权，关闭设备句柄与动力学上下文。"""
         if self.device is None:
             return
         device, self.device = self.device, None
         try:
-            device.write_torque(np.zeros(4))
-        finally:
             device.close()
+        finally:
             self.context.close()
 
     def __enter__(self):

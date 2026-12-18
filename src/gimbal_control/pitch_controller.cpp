@@ -220,13 +220,13 @@ PitchStepResult PitchController::step(const double angle3[3], const double veloc
                                       double target_pitch, double direction, double dt,
                                       const double* applied_pitch_history,
                                       int applied_pitch_history_len,
-                                      const PitchPreviewInput* preview) {
+                                      const PitchPreviewInput* preview, bool warn_on_overspeed) {
     for (int index = 0; index < 3; ++index) {
         require_finite(angle3[index], "angle3");
         require_finite(velocity3[index], "velocity3");
     }
     return step_impl(angle3[2], velocity3[2], max_abs3(velocity3), target_pitch, direction, dt,
-                     applied_pitch_history, applied_pitch_history_len, preview);
+                     applied_pitch_history, applied_pitch_history_len, preview, warn_on_overspeed);
 }
 
 PitchStepResult PitchController::step(const std::array<double, 3>& angle3,
@@ -254,7 +254,7 @@ PitchStepResult PitchController::step_impl(double q_obs, double v_obs, double pe
                                            double target_pitch, double direction, double dt,
                                            const double* applied_pitch_history,
                                            int applied_pitch_history_len,
-                                           const PitchPreviewInput* preview) {
+                                           const PitchPreviewInput* preview, bool warn_on_overspeed) {
     // 入参 fail-fast 校验
     require_finite(q_obs, "angle_pitch");
     require_finite(v_obs, "velocity_pitch");
@@ -317,12 +317,14 @@ PitchStepResult PitchController::step_impl(double q_obs, double v_obs, double pe
 
     const double d_pitch = clamp_value(direction, -1.0, 1.0);
 
-    // 0) 全局角速度保护：8 rad/s 保护锁存，输出零力矩且不推进状态
-    if (stopped_ || peak_velocity > params::kAngularVelocityLimit) {
+    // 已锁存的保护只能由 reset 解除。测试期间的超速告警继续使用真实速度更新控制器。
+    const bool overspeed = peak_velocity > params::kAngularVelocityLimit;
+    if (stopped_ || (overspeed && !warn_on_overspeed)) {
         stopped_ = true;
         PitchStepResult result{};
         result.target = target_;
         result.protection = true;
+        result.overspeed = overspeed;
         result.external_target = true;
         result.preview_length = last_preview_len_;
         for (int index = 0; index < last_preview_len_; ++index) {
@@ -588,6 +590,7 @@ PitchStepResult PitchController::step_impl(double q_obs, double v_obs, double pe
     result.torque_limited = u_limited;
     result.target = target_;
     result.protection = false;
+    result.overspeed = overspeed;
     result.target_moving = target_moving;
     result.external_target = true;
     result.d_hat = d_hat;

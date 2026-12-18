@@ -408,6 +408,28 @@ void check_protection() {
         require(first_protection.prediction_length == 0, "首拍保护预测长度应为 0");
     }
     {
+        PitchController controller;
+        controller.reset(-.1, 0.);
+        const double angle[3]{0., 0., -.1};
+        const double rest[3]{};
+        controller.step(angle, rest, -.1, 0., kDt);
+        for (int axis = 0; axis < 3; ++axis) {
+            double fast[3]{};
+            fast[axis] = -8.5;
+            const auto sample = controller.step(angle, fast, -.1, 0., kDt, nullptr, 0, nullptr, true);
+            require(sample.overspeed && !sample.protection && !controller.stopped(), "超速告警中断了控制");
+            require(std::isfinite(sample.torque) && sample.prediction_length == params::kPredictionLength &&
+                    controller.step_count() == axis + 2, "告警期间没有更新控制和预测");
+        }
+        const auto recovered = controller.step(angle, rest, -.1, 0., kDt);
+        require(!recovered.overspeed && !recovered.protection && controller.step_count() == 5,
+                "超速结束后未继续更新");
+        const double fast[3]{0., 0., 8.5};
+        require(controller.step(angle, fast, -.1, 0., kDt).protection, "告警选项影响后续默认调用");
+        require(controller.step(angle, rest, -.1, 0., kDt, nullptr, 0, nullptr, true).protection,
+                "告警选项解除了已锁存的保护");
+    }
+    {
         PitchController vector_controller;
         PitchController scalar_controller;
         vector_controller.reset(std::array<double, 3>{0.3, 0.2, -0.1},

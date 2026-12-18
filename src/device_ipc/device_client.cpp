@@ -1,9 +1,69 @@
 #include "device_client.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <fcntl.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <thread>
+#include <unistd.h>
+
 namespace tcrg {
 namespace device {
+namespace {
+using Clock = std::chrono::steady_clock;
+using namespace bcl::com::mcu;
 
-DeviceClient::DeviceClient(const std::string& shm_name) : client_(shm_name) {}
+double seconds_now() {
+    return std::chrono::duration<double>(Clock::now().time_since_epoch()).count();
+}
+
+bool neutral_targets(const bcl::serial_comm::AxisControlData& a) {
+    return a.yaw_big_target_position == 0. && a.yaw_big_target_velocity == 0. &&
+           a.roll_target_position == 0. && a.roll_target_velocity == 0. &&
+           a.yaw_small_target_position == 0. && a.yaw_small_target_velocity == 0. &&
+           a.pitch_target_position == 0. && a.pitch_target_velocity == 0. &&
+           a.yaw_big_mode == AXIS_MODE_TORQUE_ONLY && a.roll_mode == AXIS_MODE_TORQUE_ONLY && a.roll_torque == 0.;
+}
+
+bool released(const bcl::serial_comm::AxisControlData& a) {
+    return neutral_targets(a) && a.pitch_mode == AXIS_MODE_TORQUE_PLUS_PID &&
+           a.yaw_small_mode == AXIS_MODE_TORQUE_PLUS_PID &&
+           a.yaw_big_torque == 0. && a.yaw_small_torque == 0. && a.pitch_torque == 0.;
+}
+}  // namespace
+
+DeviceClient::DeviceClient(const std::string& shm_name) : name_(shm_name), client_(shm_name) {}
+
+DeviceClient::~DeviceClient() {
+    release();
+}
+
+void DeviceClient::relinquish() {
+    if (writer_fd_ >= 0) ::close(writer_fd_);
+    writer_fd_ = -1;
+    sent_ = 0;
+}
+
+bool DeviceClient::accepts(const bcl::serial_comm::AllInfo& info) const {
+    const auto& c = info.send_data.capture_control;
+    const auto& a = info.send_data.axes;
+    const double last = info.server_info.last_vision_write_time;
+    const double age = info.server_info.timestamp - last;
+    if (info.mcu_data.gimbal_controllable != 2 || c.shutter_release || c.lens_heater_enable ||
+        !std::isfinite(age) || age < 0. || !neutral_targets(a)) return false;
+    if (!sent_) return released(a) && (last == 0. || age >= 1.);
+    // 请求异步入队，首条指令在服务端公布前仍会读到空闲快照。
+    if (last < acquired_at_) return released(a) && info.server_info.timestamp - acquired_at_ < .015;
+    if (a.yaw_small_mode != AXIS_MODE_TORQUE_ONLY || a.pitch_mode != AXIS_MODE_TORQUE_ONLY) return false;
+    for (unsigned int i = 0; i < std::min<unsigned int>(sent_, history_.size()); ++i) {
+        const auto& h = history_[i];
+        if (a.yaw_big_torque == h.yaw_big_torque && a.yaw_small_torque == h.yaw_small_torque &&
+            a.pitch_torque == h.pitch_torque) return true;
+    }
+    return false;
+}
 
 bool DeviceClient::read(DeviceSnapshot& snapshot) {
     bcl::serial_comm::AllInfo info{};
@@ -41,12 +101,76 @@ bool DeviceClient::read(DeviceSnapshot& snapshot) {
     return true;
 }
 
-bool DeviceClient::write_torque(const double torque[4]) {
-    bcl::serial_comm::VisWrite write{};
-    if (has_info_) {
-        write.serial.capture_control = last_info_.send_data.capture_control;
-        write.vision_to_nav = last_info_.vis_to_nav;
+bool DeviceClient::write_torque(const double torque[4], int allowed_warnings, MotorLimit& limit,
+                                TcrgDeviceWriteReview* review) {
+    limit = {};
+    if (!has_info_) return false;
+    if (writer_fd_ < 0) {
+        writer_fd_ = ::shm_open(name_.c_str(), O_RDONLY | O_CLOEXEC, 0);
+        if (writer_fd_ < 0 || ::flock(writer_fd_, LOCK_EX | LOCK_NB) != 0) {
+            relinquish();
+            return false;
+        }
+        acquired_at_ = seconds_now();
     }
+    bcl::serial_comm::AllInfo latest{};
+    if (!client_.vis_get_all_info(latest)) return false;
+    if (!accepts(latest)) {
+        if (!sent_) relinquish();
+        return false;
+    }
+    const auto& m = latest.mcu_data;
+    const auto& t = latest.server_info;
+    const double now = seconds_now();
+    if (!(now >= t.timestamp && now - t.last_mcu_receive_time <= .015 && now - t.last_imu_receive_time <= .015 &&
+          now - last_info_.server_info.last_mcu_receive_time <= .015 && now - last_info_.server_info.last_imu_receive_time <= .015 &&
+          t.timestamp >= t.last_mcu_receive_time && t.timestamp >= t.last_imu_receive_time &&
+          m.roll_torque == 0. &&
+          std::abs(torque[0]) <= 6.561 && torque[1] == 0. && std::abs(torque[2]) <= 2. && std::abs(torque[3]) <= 3.992)) return false;
+    limit = motor_limit(m.yaw_small_position, m.pitch_position,
+                        {m.yaw_big_velocity, m.yaw_small_velocity, m.pitch_velocity}, 8.,
+                        std::max({m.yaw_big_temperature, m.roll_temperature,
+                                  m.yaw_small_temperature, m.pitch_temperature}), m.roll_position, m.roll_velocity);
+    if (limit.blocks_write(allowed_warnings, sent_ != 0)) return false;
+    if (send(torque, false, latest)) {
+        if (review) *review = {limit.warnings, m.roll_position, m.roll_velocity};
+        return true;
+    }
+    // 通信故障优先，不能被同一帧的运动告警覆盖。
+    limit = {};
+    return false;
+}
+
+bool DeviceClient::release() {
+    if (!sent_) {
+        relinquish();
+        return true;
+    }
+    bcl::serial_comm::AllInfo info{};
+    bool confirmed = false;
+    if (client_.vis_get_all_info(info) && accepts(info)) {
+        const double zero[4]{};
+        const double begin = seconds_now();
+        if (send(zero, true, info)) {
+            while (seconds_now() - begin < .05) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                if (client_.vis_get_all_info(info) && info.server_info.last_vision_write_time >= begin &&
+                    info.server_info.last_mcu_receive_time > info.server_info.last_vision_write_time &&
+                    released(info.send_data.axes) && info.mcu_data.roll_torque == 0.) {
+                    confirmed = true;
+                    break;
+                }
+            }
+        }
+    }
+    relinquish();
+    return confirmed;
+}
+
+bool DeviceClient::send(const double torque[4], bool release, const bcl::serial_comm::AllInfo& latest) {
+    bcl::serial_comm::VisWrite write{};
+    write.serial.capture_control = latest.send_data.capture_control;
+    write.vision_to_nav = latest.vis_to_nav;
 
     bcl::serial_comm::AxisControlData& axes = write.serial.axes;
     axes.yaw_big_mode = bcl::com::mcu::AXIS_MODE_TORQUE_ONLY;
@@ -56,7 +180,8 @@ bool DeviceClient::write_torque(const double torque[4]) {
     axes.roll_mode = bcl::com::mcu::AXIS_MODE_TORQUE_ONLY;
     axes.roll_target_position = 0.0f;
     axes.roll_target_velocity = 0.0f;
-    axes.roll_torque = static_cast<float>(torque[1]);
+    // 该车 roll 已机械锁定。启动、复位以及姿态滤波器状态均不得改变零力矩约束。
+    axes.roll_torque = 0.0f;
     axes.yaw_small_mode = bcl::com::mcu::AXIS_MODE_TORQUE_ONLY;
     axes.yaw_small_target_position = 0.0f;
     axes.yaw_small_target_velocity = 0.0f;
@@ -65,7 +190,16 @@ bool DeviceClient::write_torque(const double torque[4]) {
     axes.pitch_target_position = 0.0f;
     axes.pitch_target_velocity = 0.0f;
     axes.pitch_torque = static_cast<float>(torque[3]);
-    return client_.vis_write(write);
+    if (release) {
+        axes.yaw_small_mode = bcl::com::mcu::AXIS_MODE_TORQUE_PLUS_PID;
+        axes.pitch_mode = bcl::com::mcu::AXIS_MODE_TORQUE_PLUS_PID;
+    }
+    if (!client_.vis_write(write)) return false;
+    if (!release) {
+        history_[sent_ % history_.size()] = axes;
+        ++sent_;
+    }
+    return true;
 }
 
 }  // namespace device

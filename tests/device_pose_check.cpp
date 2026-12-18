@@ -10,6 +10,7 @@
 #include <stdexcept>
 
 #include "device_ipc/chassis_pose.hpp"
+#include "device_ipc/field_calibration.hpp"
 
 namespace {
 
@@ -413,6 +414,25 @@ bool check_yaw_continuity() {
 }
 
 // 检查 4：按 omega_4 公式构造 B4 本体系陀螺输入，反解出的 yaw_rate 应等于 psi_dot
+bool check_pitch_rate() {
+    using namespace tcrg::device;
+    Compare pitch_rate{"双 yaw 运动时的 pitch 关节速率", 1.e-9};
+    for (double slope : {0., .00454, .22}) for (double b : {-7.5, -.85, .4, 3.15})
+        for (double s : {-.98, -.42, .0, .55, .93}) for (double p : {-.49, -.12, .25}) {
+            const double joint_angle[]{b, kCalibratedRoll, s, p};
+            const Chain chain = build_chain(slope, -.87, .57, joint_angle);
+            ImuMeasurement imu{};
+            if (!fill_imu_angles(chain.head, imu)) return false;
+            const Vector3d omega = chain.normal * 1.43 + column(chain.joint2, 2) * (-1.75) +
+                                   column(chain.joint3, 0) * .83;
+            const Vector3d gyro = apply(transpose(chain.head), omega);
+            const double head_rate = gyro[0]*std::cos(imu.euler_roll) + gyro[2]*std::sin(imu.euler_roll);
+            pitch_rate.add(.83, joint_pitch_rate(imu.euler_pitch, head_rate, slope, .57 + b + .87,
+                                                 s, p, 1.43, -1.75));
+        }
+    return pitch_rate.report();
+}
+
 bool check_yaw_rate() {
     std::mt19937 rng(20261127u);
     std::uniform_real_distribution<double> slope_angle_distribution(0.05, 0.6);
@@ -1258,6 +1278,9 @@ int main() {
         ok = false;
     }
     if (!check_yaw_continuity()) {
+        ok = false;
+    }
+    if (!check_pitch_rate()) {
         ok = false;
     }
     if (!check_yaw_rate()) {

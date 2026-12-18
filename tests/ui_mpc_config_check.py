@@ -22,7 +22,7 @@ EXPECTED_NAMES = {
     "DISTURBANCE_TIME_CONSTANT", "DISTURBANCE_LIMIT", "DISTURBANCE_INCREMENT_LIMIT",
     "DISTURBANCE_LEAK_TIME_CONSTANT", "BASE_MOTION_TIME_CONSTANT", "ANGULAR_VELOCITY_LIMIT",
     "NOTCH_ENABLE", "NOTCH_FREQ_HZ", "NOTCH_Q", "NOTCH_DEPTH_DB", "NOTCH_ON_MEASUREMENT",
-    "NOTCH_ON_TORQUE", "DELAY_COMPENSATION_STEPS", "PITCH_DEDICATED",
+    "NOTCH_ON_TORQUE", "DELAY_COMPENSATION_STEPS", "PITCH_DEDICATED", "PREVIEW_CONTROL",
 }
 
 
@@ -99,7 +99,8 @@ def main() -> None:
         if controller.delay_compensation_steps != config.DELAY_COMPENSATION_STEPS:
             raise RuntimeError("Smith 延迟补偿拍数没有取配置")
         struct = _config_struct()
-        if (struct.notch_enable != int(bool(config.NOTCH_ENABLE))
+        if (struct.preview_control != int(config.PREVIEW_CONTROL)
+                or struct.notch_enable != int(bool(config.NOTCH_ENABLE))
                 or struct.notch_on_measurement != int(bool(config.NOTCH_ON_MEASUREMENT))
                 or struct.notch_on_torque != int(bool(config.NOTCH_ON_TORQUE))
                 or struct.delay_compensation_steps != int(config.DELAY_COMPENSATION_STEPS)
@@ -110,7 +111,7 @@ def main() -> None:
             raise RuntimeError("C++ 配置结构的陷波、延迟补偿或 pitch 独立控制字段没有取配置")
     finally:
         controller.close()
-    print("界面默认 MPC 配置校验通过：全部参数来自 mpc.ui_mpc_config，不含积分、偏置与高低目标切换")
+    print("仿真 MPC 参数和现场 C++ 控制配置均通过校验")
 
 
 if __name__ == "__main__":

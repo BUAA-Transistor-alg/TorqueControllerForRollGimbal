@@ -1,7 +1,6 @@
-"""界面控制器：直接力矩、PID 目标位置、策略网络目标位置。
+"""界面的直接力矩、PID、策略网络与 Python 三自由度 MPC 控制器。
 
-控制器只读取观测字典（关节角、角速度、坡度、坡向、底盘状态）、按键输入与时间步，输出四维力矩；
-不依赖仿真后端的具体实现，接真实环境时同一套控制器可以直接使用。
+根据观测、按键与时间步计算四轴力矩。现场三轴预览使用 cpp_mpc 中的独立控制接口。
 """
 
 from __future__ import annotations
@@ -158,7 +157,7 @@ class TargetController(Controller):
 class PidController(TargetController):
     """PID 目标位置：比例-积分-微分反馈，各轴力矩按 AXIS_TORQUE_LIMIT 限幅。
 
-    目标位置限幅与 MPC 模式相同：大 yaw 取 ±π，其余三轴限制在硬限位内侧 0.07 rad。
+    目标限幅使用 target_bounds()，大 yaw 取 ±π，其余三轴预留行程余量。
     """
 
     def __init__(self, target_rate: float, real: bool = False):
@@ -235,8 +234,8 @@ class MpcController(TargetController):
     预测模型中的常数输入扰动状态补偿，扰动由一步预测速度残差观测并带泄漏时间常数，预测模型
     使用有效力矩 u+d；底盘 yaw 角速度与角加速度经一阶低通后进入模型，启动与复位用当前位形的
     模型静态重力矩初始化首拍力矩。求解参数、目标限幅、权重、观测器参数与预测目标都取自
-    mpc.ui_mpc_config；模型路径与惯量来源由界面从同一配置读取后传入模型。现场设备 C++ worker
-    实现同一套逻辑，本类用于仿真与测试。
+    mpc.ui_mpc_config，界面从该配置读取模型路径与惯量来源。本类按当前目标计算三自由度 MPC。
+    现场 C++ 工作线程默认使用三轴位置预览控制器。
     """
 
     def __init__(self, target_rate: float | None = None, model=None,
@@ -402,7 +401,7 @@ class MpcController(TargetController):
             self.mpc.set_previous_torque(static_torque)
             self._solver_seeded = True
         self._update_observer(angle3, velocity3, terrain, base)
-        # Smith 型延迟补偿：用已写入且在链路中的最近 D 拍指令把 MPC 初始状态前向预测 D 拍
+        # Smith 延迟补偿假设最近 D 拍指令仍在传输，以 self.dt 为步长预测初始状态。
         q_init, v_init = angle3, velocity3
         steps = self.delay_compensation_steps
         if steps > 0 and self._previous_angle is not None:

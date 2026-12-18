@@ -3,10 +3,8 @@
 namespace tcrg {
 namespace device {
 
-void mask_locked_roll_torque(double torque[4], bool locked) {
-    if (locked) {
-        torque[1] = 0.0;
-    }
+void mask_locked_roll_torque(double torque[4]) {
+    torque[1] = 0.0;
 }
 
 }  // namespace device

@@ -43,6 +43,7 @@ struct PitchStepResult {
     double torque_limited = 0.0;
     double target = 0.0;
     bool protection = false;
+    bool overspeed = false;
     bool target_moving = false;
     bool external_target = true;
     // KF/Smith 扰动估计与模态状态（Smith 后，当前 u 作用时刻）
@@ -93,11 +94,13 @@ public:
     //   applied_pitch_history/len: 旧到新，末元素为上一拍最终实际 pitch；len 可大于 8，内部取最后 8 拍；
     //   preview: 可选未来方向/目标序列；生产传 nullptr；
     //   参数非法（非有限、dt<=0、历史指针与长度不一致等）抛 std::invalid_argument。
+    // 已经接管的 MPC 扰动测试可按单次调用报告超速，保留原始观测和状态更新。
     PitchStepResult step(const double angle3[3], const double velocity3[3], double target_pitch,
                          double direction, double dt,
                          const double* applied_pitch_history = nullptr,
                          int applied_pitch_history_len = 0,
-                         const PitchPreviewInput* preview = nullptr);
+                         const PitchPreviewInput* preview = nullptr,
+                         bool warn_on_overspeed = false);
     PitchStepResult step(const std::array<double, 3>& angle3, const std::array<double, 3>& velocity3,
                          double target_pitch, double direction, double dt,
                          const double* applied_pitch_history = nullptr,
@@ -136,7 +139,8 @@ private:
     void reset_impl(double angle_pitch, double velocity_pitch, double target_pitch);
     PitchStepResult step_impl(double q_obs, double v_obs, double peak_velocity, double target_pitch,
                               double direction, double dt, const double* applied_pitch_history,
-                              int applied_pitch_history_len, const PitchPreviewInput* preview);
+                              int applied_pitch_history_len, const PitchPreviewInput* preview,
+                              bool warn_on_overspeed = false);
 
     double gravity(double q) const;
     double friction(double v) const;

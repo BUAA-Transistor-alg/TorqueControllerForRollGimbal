@@ -1,19 +1,18 @@
 """四自由度串链动力学可视化。
 
-PyBullet 只用于显示与键盘交互，不参与动力学计算。动力学由仿真后端承担：后端实现
-`gimbal_env.Environment` 的 reset / step / close 接口，默认是 100 Hz（dt = 0.01 s）的
-GimbalEnv；换成真实世界控制时实现同一个接口并在创建 Viewer 时传入即可，控制器与界面不需要
-改动。控制器只读取观测字典并输出四维力矩，四种模式共用同一个 100 Hz 循环。
+PyBullet 用于显示与键盘交互。仿真默认使用 GimbalEnv，步长 10 ms。
+通过 --device --mode mpc 启动实机时，独立 C++ 进程按 5 ms 更新三轴预览控制。
+界面负责输入、状态显示与退出。实机 roll 由机械锁固定，始终发送纯力矩零指令。
 
 键盘：
   1 / 2   关节 1  +1 / -1 N·m（力矩模式）或目标位置 +/−（目标位置模式）
   3 / 4   关节 2  同上
   5 / 6   关节 3  同上
   7 / 8   关节 4  同上
-  m       在直接力矩、PID 目标位置、策略网络目标位置、MPC 目标位置四种模式间切换
-  l       锁定/解锁 roll 轴（仅仿真后端；MPC 模式固定为锁定）
-  r       回到零位
-  q/ESC   退出
+  m       切换力矩、PID、策略和 MPC 模式，独立 C++ 控制服务运行时无效
+  l       在仿真中锁定或解锁 roll，MPC 模式固定锁定
+  r       复位，实机预览以当前姿态重新初始化
+  q/ESC   退出，现场控制会请求交还电控内环
 
 锁定 roll 轴后动力学切换到三自由度合并模型，roll 目标固定为锁定角且 roll 按键失效；
 解锁后 roll 目标保持锁定角，按键恢复控制。现场设备后端没有这个功能。
@@ -27,18 +26,10 @@ mpc/ui_mpc_config.py 的 TARGET_BOUNDS 给出，roll 目标固定为锁定角。
 作为当前参考目标，其余 20 个元素作为未来 0.2 s 的预瞄目标，已压入的目标点数值不再变化；按训练时
 的 142 维观测布局输出归一化动作，再乘以标称电机力矩系数得到力矩。
 
-MPC 模式使用现场设备辨识模型（默认模型路径取 mpc/ui_mpc_config.py 的 MODEL_PATH，可通过 --mpc-model 指定），
-并在 3 自由度 roll 锁定模型上求解固定时域最优控制问题：仿真后端把 roll 锁定到配置的 LOCK_ANGLE，
-只优化大 yaw、小 yaw、pitch，返回的 roll 力矩为零；现场设备 C++ worker 以首帧观测的 roll 角作为锁定角并开启
-IPC roll 固定模式，使模型锁定角与现场设备机械锁定角一致。MPC 模型的质量、质心、安装偏置与阻尼取辨识值，
-惯量来源默认取配置的 INERTIA_SOURCE（cad 时用 CAD 先验），`--mpc-inertia identified` 可切回纯辨识惯量。
-代价包含角度跟踪、零目标的速度正则化、力矩幅值、力矩变化率与关节软限位，求解器在 C++ 端用反向伴随梯度
-完成优化；目标位置由按键以固定速度移动，预测区间内的目标取当前目标常值。控制器使用单一权重组，不含
-积分项、固定力矩偏置或高低目标权重切换；模型失配与摩擦由预测模型中的常数输入扰动状态补偿，扰动由一步
-预测速度残差观测并带泄漏时间常数，预测模型使用有效力矩 u+d；底盘 yaw 角速度与角加速度经一阶低通后作为
-模型输入，启动与复位时用当前位形的模型静态重力矩初始化首拍力矩。界面默认 MPC 的全部控制参数（模型路径、
-惯量来源、锁定角、目标速度、步长、时域、迭代上限、收敛阈值、力矩上限、代价权重、软限位、目标限幅、
-扰动观测器时间常数、泄漏时间常数、各轴限幅与底盘运动滤波时间常数）集中在 mpc/ui_mpc_config.py。
+默认控制模型的 56 个参数来自简化仿真。cad 选项用 CAD 先验替换惯量，identified 保留文件中的惯量。
+仿真 MPC 在预测时域内保持当前目标。实机默认由 PreviewServo 读取未来 10 至 200 ms 的 20 个
+三轴绝对位置，使用平地标定、逆动力学前馈、位置与速度反馈和有界积分。每次更新均输出 20 个预测点。
+工作线程根据标定后的首帧确定等效锁定角，按原始电机反馈检查机械锁和行程。
 
 界面按观测中的坡度、坡向与底盘 yaw 计算底盘姿态 R0 = R_G R_z(ψ)，地面、基座与四个刚体都画在
 该姿态下。仿真后端可在启动时设置坡度、坡向、底盘 yaw 与参考点加速度；现场设备后端每个控制拍用头部
@@ -51,6 +42,7 @@ IMU 反解的坡度、坡向与 yaw 更新显示，底盘加速度暂未解算�
   python ui.py --mode mpc             # 启动即进入 MPC 模式
   python ui.py --mode mpc --slope-angle 12 --slope-direction -35 --base-yaw 25 --base-acceleration 0.1 -0.05 0.2
   python ui.py --device --mode mpc     # 现场设备后端，坡度、坡向、底盘 yaw 来自 IMU 反解
+  python ui.py --device --mode mpc --no-exit-on-limit  # 接管后四轴超速、roll 原始角偏离、行程或俯仰角差超限仅告警
   python ui.py --direct --steps 100 --mode rl --torque 1   # 无界面自检
   python ui.py --direct --steps 100 --mode mpc --torque 1  # MPC 无界面自检
 
@@ -82,7 +74,8 @@ import gimbal_dynamics as gd
 import params
 from backend import make_simulation_env
 from controllers import MpcController, PidController, RlController, TorqueController
-from cpp_mpc import CppMpcController, CppMpcEnvironment
+from cpp_mpc import (CppMpcController, CppMpcEnvironment, DEVICE_SHM, LIMIT_FLAGS, MpcDeviceError,
+                     MpcNotAcquiredError, MpcReleaseError)
 from mpc import ui_mpc_config as mpc_config
 
 DEFAULT_POLICY = Path(__file__).resolve().parents[2] / "data" / "rl_final.pt"
@@ -192,12 +185,10 @@ def create_visual_body(shape_id, position, color, mass: float = 0.0) -> int:
 
 
 def load_mpc_model(path: Path, inertia: str | None = None) -> gd.TcrgModel:
-    """读取辨识出的 56 维原始参数，构造 MPC 控制器使用的模型。
+    """读取控制器的 56 维参数。默认文件来自简化仿真。
 
-    inertia 为 None 时取 mpc.ui_mpc_config.INERTIA_SOURCE。inertia="cad" 时质量、质心、
-    安装偏置与阻尼取辨识值，惯量取 CAD 先验；inertia="identified" 时全部取辨识值。
-    辨识得到的 roll、小 yaw、pitch 惯量比 CAD 大一个数量级以上，直接用它们做闭环预测
-    会让 pitch 在松手后进入极限环；惯量改用 CAD 先验后现场设备目标阶跃回中心可以稳定收敛。
+    惯量来源默认取 mpc.ui_mpc_config.INERTIA_SOURCE。cad 使用 CAD 先验替换惯量，
+    identified 保留文件中的惯量。质量、质心、安装偏置与阻尼来自模型文件。
     """
     if inertia is None:
         inertia = mpc_config.INERTIA_SOURCE
@@ -228,7 +219,10 @@ class Viewer:
                  terrain: dict | None = None, base: dict | None = None,
                  mpc_model_path: str | Path | None = None,
                  mpc_inertia: str | None = None,
-                 log_path: str | Path | None = None):
+                 log_path: str | Path | None = None,
+                 no_exit_on_limit: bool = False,
+                 initial_device_error: MpcDeviceError | None = None,
+                 device_shm: str = DEVICE_SHM):
         if mode not in ("torque", "pid", "rl", "mpc"):
             raise ValueError("未知模式 %s" % mode)
         self.direct = direct
@@ -264,11 +258,13 @@ class Viewer:
                                             [0.35, 0.35, 0.35, 1.0])
         self.axis_ids = [-1, -1, -1, -1]
 
-        self.env = make_simulation_env() if environment is None else environment
-        self.cpp_mpc = getattr(self.env, "mpc_worker", None) is not None
+        self.env = environment
+        if environment is None and initial_device_error is None:
+            self.env = make_simulation_env()
+        self.cpp_mpc = initial_device_error is not None or getattr(self.env, "mpc_worker", None) is not None
         self.lock_available = bool(getattr(self.env, "supports_roll_lock", False))
         self.base_acceleration_available = bool(
-            getattr(self.env, "supports_base_acceleration", True))
+            getattr(self.env, "supports_base_acceleration", self.env is not None))
         self.terrain_config = (dict(terrain) if terrain is not None
                                else {"slope_angle": 0.0, "slope_direction": 0.0})
         self.base_config = (dict(base) if base is not None
@@ -295,7 +291,22 @@ class Viewer:
         self.observation = None
         self.mode_text_id = -1
         self.base_text_id = -1
-        self.reset()
+        self.no_exit_on_limit = no_exit_on_limit
+        self.reported_limits = 0
+        self.device_shm = device_shm
+        self.monitor = None
+        self.monitor_label = ""
+        self.feedback_error = None
+        self.exit_code = 0
+        self.monitor_roll_warnings: set[str] = set()
+        self.peak_head_rate = None
+        if initial_device_error is not None:
+            self._observe_after_device_error(initial_device_error)
+            return
+        try:
+            self.reset()
+        except MpcDeviceError as error:
+            self._observe_after_device_error(error)
 
     def controller(self):
         if self.mode not in self.controllers:
@@ -351,6 +362,8 @@ class Viewer:
         return pairs
 
     def _enforce_roll_target(self) -> None:
+        if self.cpp_mpc:
+            return  # 现场目标由控制线程按机械锁定角发布。
         controller = self.controllers.get(self.mode)
         target = getattr(controller, "target", None)
         if target is None:
@@ -420,6 +433,8 @@ class Viewer:
         torque = controller.command(self.observation, self.inputs(), STEP)
         observation_before = self.observation
         self.observation = self.env.step({"torque": torque})
+        if self.log_path is None:
+            return
         self._trace["time"].append(now)
         self._trace["frame_dt"].append(frame_dt)
         self._trace["angle"].append(np.asarray(observation_before["angle"], dtype=float))
@@ -452,6 +467,83 @@ class Viewer:
                 self._advance_control()
             if not hasattr(self.env, "_pace"):
                 time.sleep(FRAME_DT)
+
+    def _report_device_stop(self, error: MpcDeviceError) -> None:
+        if not (self.cpp_mpc and self.no_exit_on_limit):
+            raise error
+        self.exit_code = 7
+        if isinstance(error, MpcReleaseError):
+            self.exit_code = 9
+            state = "HANDOVER UNCONFIRMED"
+            note = "交还未确认，设备可能仍在执行上一条指令，请立即核实电控状态"
+        elif isinstance(error, MpcNotAcquiredError):
+            state = "NOT ACQUIRED"
+            note = "本次没有接管云台"
+        else:
+            state = "HANDOVER CONFIRMED"
+            note = "已确认交还电控"
+        self.monitor_label = f"MPC STOPPED | {state} | READ ONLY (q/Esc)"
+        print(f"{error}。MPC 已停止。{note}。", file=sys.stderr, flush=True)
+
+    def _observe_after_device_error(self, error: MpcDeviceError) -> None:
+        if not (self.cpp_mpc and self.no_exit_on_limit):
+            raise error
+        # 服务在发布停止原因后才等待交还。以最终退出状态判断是否已经交还。
+        if self.env is not None:
+            try:
+                self.env.close()
+            except MpcReleaseError as unconfirmed:
+                error = unconfirmed
+        self._report_device_stop(error)
+        self.pressed.clear()
+        print("仅继续读取反馈，不会自动接管。按 q 或 Esc 退出。", file=sys.stderr, flush=True)
+        from device_ipc import Device
+        self.monitor = Device(shm_name=self.device_shm, sample_timeout=0.05)
+        self.monitor.set_field_calibration(mpc_config.PREVIEW_CONTROL)
+        self._read_monitor()
+
+    def _read_monitor(self) -> None:
+        from device_ipc import DeviceFeedbackError
+        try:
+            frame = self.monitor.update()
+        except DeviceFeedbackError as error:
+            if self.feedback_error != str(error):
+                print(f"只读观测等待有效反馈。{error}", file=sys.stderr, flush=True)
+            self.feedback_error = str(error)
+            self.observation = None
+            self._show_status(self.monitor_label, "NO VALID FEEDBACK | waiting for data")
+            return
+        self._update_monitor(frame, self.monitor.motor_feedback())
+        self.update_visuals()
+
+    def _update_monitor(self, frame, motor) -> None:
+        if self.feedback_error is not None:
+            print("设备反馈已恢复，继续只读观测。", file=sys.stderr, flush=True)
+            self.feedback_error = None
+        # 只读观测保留异常帧，每类异常首次出现时输出原始值。
+        checks = {
+            "纯力矩模式": motor.roll_torque_mode == 1,
+            "力矩指令": motor.roll_command == 0.0,
+            "力矩回读": frame.torque[1] == 0.0,
+            "编码器角度": abs(motor.angle[1] - 0.024) < 0.006,
+            "编码器角速度": abs(motor.velocity[1]) <= mpc_config.ANGULAR_VELOCITY_LIMIT,
+        }
+        issues = [name for name, valid in checks.items() if not valid]
+        if not self.monitor_roll_warnings.issuperset(issues):
+            self.monitor_roll_warnings.update(issues)
+            print(f"只读观测期间 roll 异常（{'、'.join(issues)}），请核查机械锁和电控状态。"
+                  f"纯力矩模式={motor.roll_torque_mode}，指令={motor.roll_command:+.6g} N·m，"
+                  f"回读={frame.torque[1]:+.6g} N·m，原始角度={motor.angle[1]:+.6f} rad，"
+                  f"角速度={motor.velocity[1]:+.6f} rad/s，设备时间={frame.server_time:.6f} s",
+                  file=sys.stderr, flush=True)
+        self.peak_head_rate = max(self.peak_head_rate or 0., abs(motor.head_pitch_rate))
+        self.observation = {
+            "angle": [motor.angle[0], frame.angle[1], motor.angle[2], frame.angle[3]],
+            "velocity": list(frame.velocity), "slope_angle": frame.slope_angle,
+            "slope_direction": frame.slope_direction, "base_yaw": frame.base_yaw,
+            "head_pitch_rate": motor.head_pitch_rate, "server_time": frame.server_time,
+            "roll_warning": bool(issues),
+        }
 
     def update_visuals(self) -> None:
         angles = [float(value) for value in self.observation["angle"]]
@@ -496,28 +588,40 @@ class Viewer:
         controller = self.controllers.get(self.mode)
         label = {"torque": "direct torque", "pid": "PID target", "rl": "RL target",
                  "mpc": "MPC target"}[self.mode]
+        if self.cpp_mpc and mpc_config.PREVIEW_CONTROL:
+            label = "3-axis preview"
         text = "mode: " + label
-        if self.lock_available:
+        if self.monitor is not None:
+            text = self.monitor_label
+        elif self.no_exit_on_limit:
+            text += " | MPC ACTIVE | motion warnings"
+            flags = self.observation["limit_flags"]
+            new_flags = flags & ~self.reported_limits
+            if new_flags:
+                names = ", ".join(name for mask, name in LIMIT_FLAGS.items() if new_flags & mask)
+                print(f"MPC 继续闭环，检测到超限 {names}，控制时间 {self.observation['time']:.3f} s",
+                      file=sys.stderr, flush=True)
+                self.reported_limits |= new_flags
+        if self.monitor is not None:
+            if self.observation["roll_warning"]:
+                text += " | ROLL WARNING"
+            elif self.monitor_roll_warnings:
+                text += " | roll warning seen"
+        elif self.lock_available:
             if self.roll_locked:
                 text += f"  roll LOCKED={self.locked_roll_angle:+.2f}"
             else:
                 text += "  roll free (l)"
         else:
-            text += "  roll lock unavailable"
+            text += "  roll torque=0"
+        target = self.observation.get("target") if self.cpp_mpc else getattr(controller, "target", None)
         for joint in range(4):
-            if getattr(controller, "target", None) is not None:
-                text += f"  T{joint + 1}={controller.target[joint]:+.2f}"
+            if target is not None:
+                text += f"  T{joint + 1}={target[joint]:+.2f}"
             text += f"  Q{joint + 1}={angles[joint]:+.2f}"
         load = getattr(controller, "load_estimate", None)
         if load is not None:
             text += "  L=" + "/".join(f"{value:+.2f}" for value in load)
-        self.mode_text_id = p.addUserDebugText(
-            text,
-            [0.0, 0.0, 0.62],
-            textColorRGB=[0.95, 0.95, 0.95],
-            textSize=1.0,
-            replaceItemUniqueId=self.mode_text_id,
-        )
         base_text = ("slope=%+.1f deg  dir=%+.1f deg  yaw=%+.1f deg"
                      % (math.degrees(slope), math.degrees(direction),
                         math.degrees(yaw)))
@@ -527,6 +631,22 @@ class Viewer:
                 float(value) for value in acceleration)
         else:
             base_text += "  acc=--"
+        if self.monitor is not None:
+            base_text = (f"Head pitch rate {self.observation['head_pitch_rate']:+.3f} rad/s"
+                         f"   Read-only peak {self.peak_head_rate:.3f} rad/s")
+        elif self.reported_limits:
+            base_text = "Limits seen: " + ", ".join(
+                name for mask, name in LIMIT_FLAGS.items() if self.reported_limits & mask)
+        self._show_status(text, base_text)
+
+    def _show_status(self, text: str, base_text: str) -> None:
+        self.mode_text_id = p.addUserDebugText(
+            text,
+            [0.0, 0.0, 0.62],
+            textColorRGB=[1., 0.3, 0.1] if self.no_exit_on_limit else [0.95, 0.95, 0.95],
+            textSize=1.0,
+            replaceItemUniqueId=self.mode_text_id,
+        )
         self.base_text_id = p.addUserDebugText(
             base_text,
             [0.0, 0.0, 0.555],
@@ -536,14 +656,21 @@ class Viewer:
         )
 
     def step(self) -> None:
-        if not self.direct:
-            if not self.handle_keyboard():
+        if self.monitor is not None:
+            # 只读期间绕过全部控制输入，包括复位、模式切换和已按下的方向键。
+            if not self.direct and {27, ord("q")}.intersection(p.getKeyboardEvents()):
                 raise KeyboardInterrupt
-        if self._control_thread is not None:
-            self.update_visuals()
-            p.stepSimulation()
-            return
-        self.advance()
+            self._read_monitor()
+        else:
+            try:
+                if not self.direct and not self.handle_keyboard():
+                    raise KeyboardInterrupt
+                if self._control_thread is not None:
+                    self.update_visuals()
+                else:
+                    self.advance()
+            except MpcDeviceError as error:
+                self._observe_after_device_error(error)
         p.stepSimulation()
 
     def close(self) -> None:
@@ -574,13 +701,24 @@ class Viewer:
             print(f"MPC trace saved: {self.log_path}")
         for controller in self.controllers.values():
             controller.close()
-        self.env.close()
-        p.disconnect(self.client)
+        try:
+            if self.monitor is None:
+                try:
+                    self.env.close()
+                except MpcDeviceError as error:
+                    self._report_device_stop(error)
+            else:
+                self.monitor.close()
+                if self.peak_head_rate is not None:
+                    print(f"只读观测期间头部俯仰角速度绝对峰值为 {self.peak_head_rate:.3f} rad/s")
+        finally:
+            if p.isConnected(self.client):
+                p.disconnect(self.client)
 
 
-def main() -> int:
-    parser = argparse.ArgumentParser(description="四自由度串链动力学 PyBullet 可视化")
-    parser.add_argument("--direct", action="store_true", help="无界面模式，用于自检")
+def parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description="四自由度串链动力学 PyBullet 可视化", allow_abbrev=False)
+    parser.add_argument("--direct", action="store_true", help="关闭图形界面，配合 --device 仍会操作实机")
     parser.add_argument("--steps", type=int, default=0, help="无界面模式下推进的帧数")
     parser.add_argument("--torque", type=float, default=0.0,
                         help="无界面模式下按住的方向键（力矩模式给力矩，目标模式移动目标）")
@@ -592,15 +730,15 @@ def main() -> int:
     parser.add_argument("--policy", default=None,
                         help="策略模式使用的检查点路径，默认 data/rl_final.pt")
     parser.add_argument("--mpc-model", type=Path, default=mpc_config.MODEL_PATH,
-                        help="MPC 模式使用的辨识模型 npz（含 56 维 model 字段），"
+                        help="控制器使用的模型 NPZ，包含 56 维 model 字段，"
                              "默认取 mpc/ui_mpc_config.py 的 MODEL_PATH")
     parser.add_argument("--mpc-inertia", choices=("cad", "identified"),
                         default=mpc_config.INERTIA_SOURCE,
-                        help="MPC 模型惯量来源：cad 使用 CAD 先验，identified 使用辨识值；"
+                        help="cad 使用 CAD 惯量，identified 保留文件中的惯量，"
                              "默认取 mpc/ui_mpc_config.py 的 INERTIA_SOURCE")
     parser.add_argument("--log", type=Path, default=None,
-                        help="把每拍时间、实际控制间隔、状态、目标、力矩与扰动估计写入 npz；"
-                             "退出时保存")
+                        help="实机 --mode mpc 写入 CSV，默认使用带时间戳的文件名。其他模式指定路径后在"
+                             "退出时保存 NPZ")
     parser.add_argument("--lock-roll", action="store_true",
                         help="无界面模式下在中途锁定 roll 轴，末尾解锁，用于自检")
     parser.add_argument("--slope-angle", type=float, default=0.0,
@@ -613,87 +751,127 @@ def main() -> int:
                         default=(0.0, 0.0, 0.0), metavar=("AX", "AY", "AZ"),
                         help="仿真模式下底盘参考点线加速度，m/s²")
     parser.add_argument("--device", action="store_true",
-                        help="连接现场设备，坡度、坡向与底盘 yaw 取头部 IMU 反解值")
-    arguments = parser.parse_args()
+                        help="接管实机，默认直接力矩模式。三轴预览需要同时指定 --mode mpc")
+    parser.add_argument("--no-exit-on-limit", action="store_true",
+                        help="仅限 --device --mode mpc。接管后四轴超速、roll 编码器角度偏离、"
+                             "小 yaw 和 pitch 行程、头部俯仰姿态与角差超限仅告警并继续闭环。"
+                             "设备故障导致停止控制时保留界面，只读等待反馈。roll 始终零力矩")
+    arguments = parser.parse_args(argv)
+    if arguments.no_exit_on_limit and not (arguments.device and arguments.mode == "mpc"):
+        parser.error("--no-exit-on-limit 仅适用于 --device --mode mpc")
+    return arguments
+
+
+def main() -> int:
+    arguments = parse_args()
     if arguments.log is None and arguments.device and arguments.mode == "mpc":
-        arguments.log = Path("data") / "ui_mpc_trace.csv"
+        arguments.log = Path("data") / f"ui_mpc_trace_{time.time_ns()}.csv"
 
     use_cpp = arguments.device and arguments.mode == "mpc"
     environment = None
+    initial_device_error = None
     if use_cpp:
         model = load_mpc_model(arguments.mpc_model, arguments.mpc_inertia)
-        environment = CppMpcEnvironment(model, log_path=arguments.log)
+        if arguments.no_exit_on_limit:
+            print("实机扰动测试已启用。接管后四轴超速、roll 编码器角度偏离、小 yaw 或 pitch 原始编码器越界、"
+                  "头部俯仰姿态或角差超限时，MPC 仍会主动施加力矩，可能快速回摆。roll 始终零力矩。"
+                  "过温、圈数异常、控制权变化或通信故障等会停止控制，界面继续只读观测。"
+                  f"控制日志路径为 {arguments.log}", file=sys.stderr, flush=True)
+        try:
+            environment = CppMpcEnvironment(model, log_path=arguments.log,
+                                             no_exit_on_limit=arguments.no_exit_on_limit)
+        except MpcDeviceError as error:
+            if not arguments.no_exit_on_limit:
+                raise
+            initial_device_error = error
     elif arguments.device:
         from device_env import FieldGimbalEnv
         environment = FieldGimbalEnv()
-    viewer = Viewer(direct=arguments.direct, mode=arguments.mode,
-                    target_rate=arguments.target_rate, policy_path=arguments.policy,
-                    environment=environment, mpc_model_path=arguments.mpc_model,
-                    mpc_inertia=arguments.mpc_inertia,
-                    log_path=None if use_cpp else arguments.log,
-                    terrain={"slope_angle": math.radians(arguments.slope_angle),
-                             "slope_direction": math.radians(arguments.slope_direction)},
-                    base={"yaw": math.radians(arguments.base_yaw),
-                          "acceleration": list(arguments.base_acceleration)})
-    if not arguments.direct and not use_cpp:
-        viewer.start_control_loop()
+    viewer = None
     try:
-        if arguments.direct:
-            steps = arguments.steps if arguments.steps > 0 else 60
-            if arguments.torque != 0.0:
-                viewer.pressed = {ord("1") if arguments.torque > 0 else ord("2")}
-            lock_step = min(10, max(1, steps // 2))
-            for index in range(steps):
-                if arguments.lock_roll and index == lock_step:
-                    viewer.toggle_roll_lock()
-                viewer.step()
-            if arguments.lock_roll:
-                print("roll lock available:", viewer.lock_available)
-                if viewer.mode == "mpc":
-                    print("roll locked by 3DOF MPC:", viewer.roll_locked)
-                else:
-                    print("roll locked after run:", viewer.roll_locked)
-                    if viewer.roll_locked:
-                        viewer.toggle_roll_lock()
-                    print("roll locked after unlock:", viewer.roll_locked)
-            angles = viewer.observation["angle"]
-            velocities = viewer.observation["velocity"]
-            print("mode:", viewer.mode)
-            print("angles:", [round(float(value), 6) for value in angles])
-            print("velocities:", [round(float(value), 6) for value in velocities])
-            print("slope_angle:", round(float(viewer.observation["slope_angle"]), 6))
-            print("slope_direction:",
-                  round(float(viewer.observation["slope_direction"]), 6))
-            print("base_yaw:", round(float(viewer.observation["base_yaw"]), 6))
-            if viewer.base_acceleration_available:
-                print("base_acceleration:", [
-                    round(float(value), 6)
-                    for value in viewer.observation["base_acceleration"]])
-            else:
-                print("base_acceleration: n/a")
-            target = getattr(viewer.controllers[viewer.mode], "target", None)
-            if target is not None:
-                print("target:", [round(float(value), 6) for value in target])
-            return 0
-        print("键盘：1/2 关节1，3/4 关节2，5/6 关节3，7/8 关节4；"
-              "力矩模式输出 ±1 N·m，目标位置模式移动目标位置；"
-              "m 循环切换 力矩/PID/策略/MPC 模式；l 锁定/解锁 roll 轴（仅仿真，MPC 模式固定锁定）；"
-              "r 复位；q/ESC 退出")
-        next_frame = time.perf_counter()
-        render_dt = (0.02 if (viewer._control_thread is not None or use_cpp) else FRAME_DT)
-        while True:
-            viewer.step()
-            next_frame += render_dt
-            delay = next_frame - time.perf_counter()
-            if delay > 0:
-                time.sleep(delay)
-            else:
-                next_frame = time.perf_counter()
+        viewer = Viewer(direct=arguments.direct, mode=arguments.mode,
+                        target_rate=arguments.target_rate, policy_path=arguments.policy,
+                        environment=environment, mpc_model_path=arguments.mpc_model,
+                        mpc_inertia=arguments.mpc_inertia,
+                        log_path=None if use_cpp else arguments.log,
+                        no_exit_on_limit=arguments.no_exit_on_limit, initial_device_error=initial_device_error,
+                        terrain={"slope_angle": math.radians(arguments.slope_angle),
+                                 "slope_direction": math.radians(arguments.slope_direction)},
+                        base={"yaw": math.radians(arguments.base_yaw),
+                              "acceleration": list(arguments.base_acceleration)})
+        _run_viewer(viewer, arguments)
     except KeyboardInterrupt:
         pass
     finally:
-        viewer.close()
-    return 0
+        if viewer is not None:
+            viewer.close()
+        elif environment is not None:
+            environment.close()
+    return viewer.exit_code if viewer is not None else 0
+
+
+def _run_viewer(viewer: Viewer, arguments: argparse.Namespace) -> None:
+    use_cpp = viewer.cpp_mpc
+    if not arguments.direct and not use_cpp:
+        viewer.start_control_loop()
+    if arguments.direct:
+        _run_direct(viewer, arguments)
+        return
+    if viewer.monitor is not None:
+        print("当前仅观测电控反馈，按 q 或 Esc 退出。")
+    elif use_cpp:
+        print("1/2 大 yaw，5/6 小 yaw，7/8 pitch，r 按当前姿态复位。"
+              "roll 保持机械锁定。正常退出前回到接管位置附近并等待静止，按 q 或 Esc 交还电控。")
+    else:
+        print("1/2、3/4、5/6、7/8 控制四个关节，实机 roll 始终零力矩。"
+              "m 切换模式，l 在仿真中切换 roll 锁定状态，r 复位，q 或 Esc 退出。")
+    next_frame = time.perf_counter()
+    render_dt = 0.02 if viewer._control_thread is not None or use_cpp else FRAME_DT
+    while p.isConnected(viewer.client):
+        viewer.step()
+        next_frame += render_dt
+        delay = next_frame - time.perf_counter()
+        if delay > 0:
+            time.sleep(delay)
+        else:
+            next_frame = time.perf_counter()
+
+
+def _run_direct(viewer: Viewer, arguments: argparse.Namespace) -> None:
+    steps = arguments.steps if arguments.steps > 0 else 60
+    if arguments.torque != 0.0 and viewer.monitor is None:
+        viewer.pressed = {ord("1") if arguments.torque > 0 else ord("2")}
+    lock_step = min(10, max(1, steps // 2))
+    for index in range(steps):
+        if arguments.lock_roll and index == lock_step and viewer.monitor is None:
+            viewer.toggle_roll_lock()
+        viewer.step()
+    if arguments.lock_roll and viewer.monitor is None:
+        print("roll lock available:", viewer.lock_available)
+        if viewer.mode == "mpc":
+            print("roll locked by 3DOF MPC:", viewer.roll_locked)
+        else:
+            print("roll locked after run:", viewer.roll_locked)
+            if viewer.roll_locked:
+                viewer.toggle_roll_lock()
+            print("roll locked after unlock:", viewer.roll_locked)
+    print("mode:", viewer.monitor_label if viewer.monitor is not None else viewer.mode)
+    if viewer.observation is None:
+        print("NO VALID FEEDBACK")
+        return
+    observation = viewer.observation
+    print("angles:", [round(float(value), 6) for value in observation["angle"]])
+    print("velocities:", [round(float(value), 6) for value in observation["velocity"]])
+    for key in ("slope_angle", "slope_direction", "base_yaw"):
+        print(f"{key}:", round(float(observation[key]), 6))
+    if viewer.base_acceleration_available:
+        print("base_acceleration:", [round(float(value), 6) for value in observation["base_acceleration"]])
+    else:
+        print("base_acceleration: n/a")
+    target = (observation.get("target") if viewer.cpp_mpc
+              else getattr(viewer.controllers[viewer.mode], "target", None))
+    if target is not None:
+        print("target:", [round(float(value), 6) for value in target])
 
 
 if __name__ == "__main__":

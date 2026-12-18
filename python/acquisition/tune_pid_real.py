@@ -3,7 +3,7 @@
 对指定关节做一次阶跃：先在安全区间内保持，再给目标一个正（或负）向阶跃，
 记录保持阶段与测试阶段的角度、角速度、力矩与时间戳，打印稳态误差、超调、
 调节时间、位置范围与速度峰值。保持阶段与测试阶段都逐点检查小 yaw、pitch
-的硬限位；越界立即写零力矩并中止，finally 中写零力矩并保存已采数据。
+的硬限位。越界立即交还控制权并中止，退出时保存已采数据。
 
 PID 不含前馈；保持与阶跃使用同一组积分状态，积分限幅可单独指定。
 大 yaw（--joint 1）没有位置限位；--step-deg 的绝对值不超过 90 度。
@@ -86,7 +86,7 @@ def range_text(record: dict) -> str:
 
 
 def fail(state: dict, stage: str, message: str) -> None:
-    """记录失败阶段后抛出异常，finally 据此保存现场数据并写零力矩。"""
+    """记录失败阶段并抛出异常，退出时交还控制权并保存已采数据。"""
     state["failure"] = stage
     raise RuntimeError(message)
 
@@ -106,7 +106,7 @@ def limit_violation(current: np.ndarray):
     """返回第一个超出硬限位的 (列, 关节号, 当前值, 下限, 上限)，未越界返回 None。"""
     for column, joint in LIMITED_COLUMNS:
         low, high = JOINT_LIMITS[joint]
-        if current[column] < low or current[column] > high:
+        if not low <= current[column] <= high:
             return column, joint, float(current[column]), low, high
     return None
 
@@ -126,7 +126,7 @@ def check_held(held: np.ndarray, target: np.ndarray, state: dict,
     for column, joint in LIMITED_COLUMNS:
         low, high = JOINT_LIMITS[joint]
         safe_low, safe_high = safe_bounds(joint)
-        if held[column] < safe_low or held[column] > safe_high:
+        if not safe_low <= held[column] <= safe_high:
             fail(state, STAGE_PRECHECK,
                  f"{STAGE_PRECHECK}检查失败：{JOINT_NAMES[column]} held 位置 "
                  f"{held[column]:.4f} rad 不在安全区间 [{safe_low:.4f}, {safe_high:.4f}] rad"
@@ -141,8 +141,8 @@ def run_phase(device: Device, target: np.ndarray, record: dict, points: int,
               frame, integral: np.ndarray, stage: str, state: dict):
     """按固定目标推进一个阶段，逐点检查小 yaw 与 pitch 的硬限位。
 
-    越界时立即写零力矩、记录越界采样点并中止；采样数组写在 record 中，
-    count 为已记录点数，供 finally 保存。
+    越界时立即交还控制权，记录越界采样点并中止。该点未发送力矩，tau 记为 NaN。
+    count 为已记录点数，供退出时保存。
     """
     deadline = time.monotonic() + DT
     for k in range(points):
@@ -151,17 +151,17 @@ def run_phase(device: Device, target: np.ndarray, record: dict, points: int,
         violation = limit_violation(current)
         if violation is not None:
             column, joint, value, low, high = violation
-            write_torque(device, np.zeros(3))
+            device.release()
             record["q"][k] = current
             record["qdot"][k] = velocity
-            record["tau"][k] = 0.0
+            record["tau"][k] = np.nan
             record["stamps"][k] = float(frame.server_time)
             record["count"] = k + 1
             record["integral"] = integral
             fail(state, stage,
                  f"{stage}检查失败：关节 {joint + 1}（{JOINT_NAMES[column]}）实际位置 "
                  f"{value:.4f} rad 超出硬限位 [{low:.4f}, {high:.4f}] rad，"
-                 f"已写零力矩并中止；失败阶段 {stage}，"
+                 f"已交还控制权并中止，失败阶段 {stage}，"
                  f"本阶段实际范围 {range_text(record)} rad；"
                  f"目标 {vector_text(target)} rad；"
                  f"{gain_text(kp, ki, kd, integral_limit)}")
@@ -240,7 +240,6 @@ def collect(arguments) -> None:
         "stage": STAGE_PREP,
     }
     try:
-        device.write_torque(np.zeros(4))
         device.reset()
         first = device.update()
         device.set_roll_lock(float(first.angle[1]))
@@ -287,6 +286,13 @@ def collect(arguments) -> None:
         frame, integral = run_phase(
             device, step_target, state["test"], arguments.test_points, kp, ki, kd,
             arguments.integral_limit, frame, integral, STAGE_TEST, state)
+        device.release()
+        violation = limit_violation(joint_vector(frame, "angle"))
+        if violation is not None:
+            axis, _, value, low, high = violation
+            fail(state, STAGE_TEST,
+                 f"测试末帧 {JOINT_NAMES[axis]} 实际位置 {value:.4f} rad 超出硬限位 "
+                 f"[{low:.4f}, {high:.4f}] rad，已交还控制权")
 
         record = state["test"]
         q = record["q"][:record["count"]]
@@ -317,18 +323,15 @@ def collect(arguments) -> None:
               f"[{tau.min():.4f}, {tau.max():.4f}] N·m")
     finally:
         try:
-            device.write_torque(np.zeros(4))
+            device.close()
         finally:
-            try:
-                if sys.exc_info()[0] is not None and state["failure"] == "无":
-                    state["failure"] = state["stage"]
-                save_result(arguments.output, state, arguments, kp, ki, kd)
-                if state["failure"] == "无":
-                    print(f"已保存到 {arguments.output}")
-                else:
-                    print(f"已保存到 {arguments.output}（失败阶段：{state['failure']}）")
-            finally:
-                device.close()
+            if sys.exc_info()[0] is not None and state["failure"] == "无":
+                state["failure"] = state["stage"]
+            save_result(arguments.output, state, arguments, kp, ki, kd)
+            if state["failure"] == "无":
+                print(f"已保存到 {arguments.output}")
+            else:
+                print(f"已保存到 {arguments.output}（失败阶段：{state['failure']}）")
 
 
 def main() -> None:

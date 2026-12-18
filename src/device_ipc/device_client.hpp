@@ -4,12 +4,14 @@
 // 只调用 vis_get_all_info 与 vis_write，不调用跟踪控制部分。
 // 本头文件依赖 BirdCamLink 的公开头文件，属于库内部实现。
 
+#include <array>
 #include <string>
 
 #include "SerialCommClient.hpp"
 #include "serial_comm/SerialCommTypes.hpp"
 
 #include "device_ipc/chassis_pose.hpp"
+#include "device_ipc/motor_limits.hpp"
 
 namespace tcrg {
 namespace device {
@@ -31,10 +33,24 @@ public:
     // 读取一帧快照；服务端未就绪时返回 false
     bool read(DeviceSnapshot& snapshot);
 
-    // 写入四个轴的纯力矩；相机控制与检测通信回写最近一次读到的快照值
-    bool write_torque(const double torque[4]);
+    ~DeviceClient();
+    DeviceClient(const DeviceClient&) = delete;
+    DeviceClient& operator=(const DeviceClient&) = delete;
+
+    // 只读句柄不会占用写入权。首次发送前取得独占锁，退出时恢复电控内环。
+    bool write_torque(const double torque[4], int allowed_warnings, MotorLimit& limit, TcrgDeviceWriteReview* review);
+    bool release();
+    const bcl::serial_comm::AllInfo& feedback() const { return last_info_; }
 
 private:
+    bool send(const double torque[4], bool release, const bcl::serial_comm::AllInfo& latest);
+    bool accepts(const bcl::serial_comm::AllInfo& info) const;
+    void relinquish();
+    const std::string name_;
+    int writer_fd_ = -1;
+    double acquired_at_ = 0.;
+    std::array<bcl::serial_comm::AxisControlData, 4> history_{};
+    unsigned int sent_ = 0;
     bcl::serial_comm::SerialCommClient client_;
     bcl::serial_comm::AllInfo last_info_{};
     bool has_info_ = false;

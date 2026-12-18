@@ -24,8 +24,12 @@ def expect_runtime_error(action, message: str) -> None:
 
 def main() -> None:
     device = Device("/tcrg_device_ipc_python_check", sample_timeout=0.05)
+    expect_runtime_error(device.motor_feedback, "尚未更新时读取电机反馈没有被拒绝")
     device.set_tilt_time_constant(0.4)
     device.set_yaw_time_constant(0.2)
+    device.set_field_calibration()
+    device.set_field_calibration(False)
+    expect_runtime_error(lambda: device.set_field_calibration(2), "非法标定选项未被拒绝")
     device.set_roll_lock(-0.2)
     device.clear_roll_lock()
     expect_runtime_error(lambda: device.set_tilt_time_constant(0.0),

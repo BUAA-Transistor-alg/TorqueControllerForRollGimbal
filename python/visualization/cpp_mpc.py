@@ -1,21 +1,36 @@
-"""现场设备 MPC C++ 工作线程的界面适配层。
-
-控制周期、现场设备读写、目标移动、roll 锁定、常数输入扰动估计、MPC、限幅与轨迹记录都在
-C++ 工作线程内完成。这里的 Python 代码只负责加载模型、传递按键方向、读取快照与
-把状态转换成界面使用的观测字典。
-"""
+"""界面与 C++ MPC 工作线程之间的按键、预览目标和预测快照传输。"""
 
 from __future__ import annotations
 
 import ctypes
+import fcntl
 import os
 import subprocess
+import tempfile
+import threading
 import time
+from contextlib import contextmanager
 from multiprocessing import shared_memory
 from pathlib import Path
 
+import numpy as np
+
 import gimbal_dynamics as gd
 from mpc import ui_mpc_config as mpc_config
+
+
+PREVIEW_COUNT = 20
+DEVICE_SHM = "/bcl_serial_comm"
+# 与 TCRG_UI_LIMIT_* 的位定义一致，控制服务按会话累计告警。
+LIMIT_FLAGS = {
+    1: "MOTOR_SPEED", 2: "HEAD_RATE", 4: "JOINT_SPEED", 8: "HEAD_ANGLE",
+    16: "PITCH_OFFSET", 32: "WRITE_SPEED", 64: "PITCH_CONTROLLER",
+    128: "SMALL_YAW_ANGLE", 256: "PITCH_ANGLE", 512: "WRITE_SMALL_YAW_ANGLE", 1024: "WRITE_PITCH_ANGLE",
+    2048: "ROLL_ANGLE", 4096: "ROLL_SPEED", 8192: "WRITE_ROLL_ANGLE", 16384: "WRITE_ROLL_SPEED",
+}
+_SERVICE_PROTOCOL = "--ui-mpc-v8"
+_SHARED_LOCK_TIMEOUT = 0.15
+_PreviewArray = (ctypes.c_double * 3) * PREVIEW_COUNT
 
 
 def _find_library() -> str:
@@ -69,10 +84,14 @@ class UiMpcConfig(ctypes.Structure):
         ("notch_depth_db", ctypes.c_double),
         ("delay_compensation_steps", ctypes.c_int),
         ("pitch_dedicated", ctypes.c_int),
+        ("preview_control", ctypes.c_int),
+        ("no_exit_on_limit", ctypes.c_int),
     ]
 
 
 class UiMpcSnapshot(ctypes.Structure):
+    # 序号与原 C 快照一起读取，保持原快照的二进制布局。
+    preview_sequence = 0
     _fields_ = [
         ("angle", ctypes.c_double * 4),
         ("velocity", ctypes.c_double * 4),
@@ -95,46 +114,74 @@ class UiMpcSnapshot(ctypes.Structure):
         ("solver_converged", ctypes.c_int),
         ("solver_loss", ctypes.c_double),
         ("message", ctypes.c_char * 256),
+        ("prediction_count", ctypes.c_int),
+        ("limit_flags", ctypes.c_uint32),
+        ("predicted_angle", _PreviewArray),
+    ]
+
+
+class UiMpcCommand(ctypes.Structure):
+    _fields_ = [
+        ("sequence", ctypes.c_uint64),
+        ("reset_sequence", ctypes.c_uint64),
+        ("input_time_ns", ctypes.c_uint64),
+        ("directions", ctypes.c_int * 3),
+        ("preview_count", ctypes.c_int),
+        ("preview", _PreviewArray),
     ]
 
 
 class UiMpcShared(ctypes.Structure):
     _fields_ = [
-        ("directions", ctypes.c_int * 3),
-        ("reset", ctypes.c_int),
+        ("command", UiMpcCommand),
         ("stop", ctypes.c_int),
         ("ready", ctypes.c_int),
         ("snapshot", UiMpcSnapshot),
+        ("preview_sequence", ctypes.c_uint64),
+        ("final_error", ctypes.c_int),
+        ("final_message", ctypes.c_char * UiMpcSnapshot.message.size),
     ]
 
 
-_lib = ctypes.CDLL(_find_library())
-_lib.tcrg_ui_mpc_worker_create.argtypes = [
-    ctypes.POINTER(gd.TcrgModel), ctypes.POINTER(UiMpcConfig),
-    ctypes.c_char_p, ctypes.c_double, ctypes.c_char_p,
-]
-_lib.tcrg_ui_mpc_worker_create.restype = ctypes.c_void_p
-_lib.tcrg_ui_mpc_worker_destroy.argtypes = [ctypes.c_void_p]
-_lib.tcrg_ui_mpc_worker_reset.argtypes = [ctypes.c_void_p]
-_lib.tcrg_ui_mpc_worker_reset.restype = ctypes.c_int
-_lib.tcrg_ui_mpc_worker_set_inputs.argtypes = [
-    ctypes.c_void_p, ctypes.POINTER(ctypes.c_int),
-]
-_lib.tcrg_ui_mpc_worker_set_inputs.restype = ctypes.c_int
-_lib.tcrg_ui_mpc_worker_inject_torque.argtypes = [
-    ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_double,
-]
-_lib.tcrg_ui_mpc_worker_inject_torque.restype = ctypes.c_int
-_lib.tcrg_ui_mpc_worker_snapshot.argtypes = [
-    ctypes.c_void_p, ctypes.POINTER(UiMpcSnapshot),
-]
-_lib.tcrg_ui_mpc_worker_snapshot.restype = ctypes.c_int
-_lib.tcrg_ui_mpc_worker_last_error.argtypes = [ctypes.c_void_p]
-_lib.tcrg_ui_mpc_worker_last_error.restype = ctypes.c_char_p
+def _worker_library() -> ctypes.CDLL:
+    lib = ctypes.CDLL(_find_library())
+    lib.tcrg_ui_mpc_worker_create.argtypes = [
+        ctypes.POINTER(gd.TcrgModel), ctypes.POINTER(UiMpcConfig),
+        ctypes.c_char_p, ctypes.c_double, ctypes.c_char_p,
+    ]
+    lib.tcrg_ui_mpc_worker_create.restype = ctypes.c_void_p
+    lib.tcrg_ui_mpc_worker_stop.argtypes = [ctypes.c_void_p]
+    lib.tcrg_ui_mpc_worker_stop.restype = ctypes.c_int
+    lib.tcrg_ui_mpc_worker_destroy.argtypes = [ctypes.c_void_p]
+    lib.tcrg_ui_mpc_worker_destroy.restype = None
+    lib.tcrg_ui_mpc_worker_reset.argtypes = [ctypes.c_void_p]
+    lib.tcrg_ui_mpc_worker_reset.restype = ctypes.c_int
+    lib.tcrg_ui_mpc_worker_set_inputs_at.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_int), ctypes.c_uint64,
+    ]
+    lib.tcrg_ui_mpc_worker_set_inputs_at.restype = ctypes.c_int
+    lib.tcrg_ui_mpc_worker_set_preview_at.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_int, ctypes.c_uint64, ctypes.c_uint64,
+    ]
+    lib.tcrg_ui_mpc_worker_set_preview_at.restype = ctypes.c_int
+    lib.tcrg_ui_mpc_worker_inject_torque.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(ctypes.c_double), ctypes.c_double,
+    ]
+    lib.tcrg_ui_mpc_worker_inject_torque.restype = ctypes.c_int
+    lib.tcrg_ui_mpc_worker_snapshot_id.argtypes = [
+        ctypes.c_void_p, ctypes.POINTER(UiMpcSnapshot), ctypes.POINTER(ctypes.c_uint64),
+    ]
+    lib.tcrg_ui_mpc_worker_snapshot_id.restype = ctypes.c_int
+    lib.tcrg_ui_mpc_worker_last_error.argtypes = [ctypes.c_void_p]
+    lib.tcrg_ui_mpc_worker_last_error.restype = ctypes.c_char_p
+    return lib
 
 
-def _config_struct() -> UiMpcConfig:
+def _config_struct(*, no_exit_on_limit: bool = False) -> UiMpcConfig:
+    if type(no_exit_on_limit) is not bool:
+        raise TypeError("no_exit_on_limit 必须是布尔值")
     config = UiMpcConfig()
+    config.no_exit_on_limit = int(no_exit_on_limit)
     config.control_dt = float(mpc_config.CONTROL_DT)
     config.target_rate = float(mpc_config.TARGET_RATE)
     config.horizon = int(mpc_config.HORIZON)
@@ -171,56 +218,183 @@ def _config_struct() -> UiMpcConfig:
     config.notch_depth_db = float(mpc_config.NOTCH_DEPTH_DB)
     config.delay_compensation_steps = int(mpc_config.DELAY_COMPENSATION_STEPS)
     config.pitch_dedicated = int(bool(mpc_config.PITCH_DEDICATED))
+    config.preview_control = int(mpc_config.PREVIEW_CONTROL)
     return config
 
 
-class CppMpcWorker:
-    """C++ 工作线程句柄：输入方向、读取快照、复位与关闭。"""
+def _preview_command(points, config: UiMpcConfig) -> UiMpcCommand:
+    values = np.asarray(points)
+    if values.shape != (PREVIEW_COUNT, 3):
+        raise ValueError(f"预览目标形状必须为 ({PREVIEW_COUNT}, 3)，收到 {values.shape}")
+    if values.dtype.kind not in "iuf" or np.ma.is_masked(points):
+        raise ValueError("预览目标必须为实数")
+    command = UiMpcCommand()
+    # 在指令自己的连续缓冲区上校验，调用方后续修改原数组不会改变已发布的目标。
+    preview = np.ctypeslib.as_array(command.preview)
+    preview[:] = values
+    if not np.isfinite(preview).all():
+        raise ValueError("预览目标包含非有限值")
+    if not ((preview >= config.target_lower) & (preview <= config.target_upper)).all():
+        raise ValueError("预览目标超出大 yaw、小 yaw 或 pitch 的目标范围（rad）")
+    command.preview_count = PREVIEW_COUNT
+    return command
 
-    def __init__(self, model: gd.TcrgModel, log_path: Path | str | None = None):
-        self._config = _config_struct()
-        self._worker = _lib.tcrg_ui_mpc_worker_create(
-            ctypes.byref(model), ctypes.byref(self._config),
-            b"/bcl_serial_comm", ctypes.c_double(0.5),
-            None if log_path is None else str(log_path).encode("utf-8"))
-        if not self._worker:
-            message = _lib.tcrg_ui_mpc_worker_last_error(None)
-            raise RuntimeError(message.decode("utf-8") if message else "未知错误")
+
+class MpcDeviceError(RuntimeError):
+    """设备反馈或控制权异常。服务退出前仍需检查交还结果。"""
+
+    code = 3
+
+
+class MpcLimitError(MpcDeviceError):
+    code = 2
+
+
+class MpcNotAcquiredError(MpcDeviceError):
+    code = 4
+
+
+class MpcReleaseError(MpcDeviceError):
+    code = 5
+
+
+_DEVICE_ERRORS = {kind.code: kind for kind in
+                  (MpcLimitError, MpcDeviceError, MpcNotAcquiredError, MpcReleaseError)}
+
+
+def _check_error(code: int, raw_message: bytes) -> None:
+    if code:
+        message = raw_message.decode("utf-8", errors="replace") or "MPC 工作线程错误"
+        raise _DEVICE_ERRORS.get(code, RuntimeError)(message)
+
+
+def _checked_snapshot(snapshot: UiMpcSnapshot) -> UiMpcSnapshot:
+    _check_error(snapshot.error, snapshot.message)
+    count = snapshot.prediction_count
+    if not 0 <= count <= PREVIEW_COUNT:
+        raise RuntimeError(f"MPC 快照预测点数无效：{count}")
+    if count and not np.isfinite(np.ctypeslib.as_array(snapshot.predicted_angle)[:count]).all():
+        raise RuntimeError("MPC 快照预测位置包含非有限值")
+    return snapshot
+
+
+class _MpcClient:
+    """按提交顺序维护键盘与预览状态，两种传输方式共用同一套切换规则。"""
+
+    def __init__(self, *, no_exit_on_limit: bool = False):
+        self._config = _config_struct(no_exit_on_limit=no_exit_on_limit)
+        self._lock = threading.RLock()
+        self._command = UiMpcCommand()
+        self._last_input_ns = 0
+
+    def _publish(self, command: UiMpcCommand, *, reset: bool = False, sampled_ns: int = 0) -> None:
+        stamp = sampled_ns or command.input_time_ns or time.monotonic_ns()
+        if stamp < self._last_input_ns:
+            raise ValueError("输入已被更新的指令覆盖")
+        command.sequence = self._command.sequence + 1
+        command.reset_sequence = self._command.reset_sequence + int(reset)
+        self._send_command(command)
+        self._command = command
+        self._last_input_ns = stamp
 
     def set_inputs(self, inputs) -> None:
-        directions = (ctypes.c_int * 3)(0, 0, 0)
+        """按住按键期间每隔小于 150 ms 续期一次。释放按键时保持当前预览。"""
+        input_time_ns = time.monotonic_ns()
+        directions = [0, 0, 0]
         joints = {0: 0, 2: 1, 3: 2}
         for joint, sign in inputs:
             if joint in joints:
-                directions[joints[joint]] = 1 if sign > 0 else -1
-        if _lib.tcrg_ui_mpc_worker_set_inputs(self._worker, directions) != 0:
+                directions[joints[joint]] = 1 if sign > 0 else -1 if sign < 0 else 0
+        with self._lock:
+            if not any(directions) and not any(self._command.directions):
+                return
+            command = UiMpcCommand()
+            command.directions[:] = directions
+            if any(directions):
+                command.input_time_ns = input_time_ns
+            self._publish(command, sampled_ns=input_time_ns)
+
+    def set_preview(self, points) -> int:
+        """提交未来 10 至 200 ms 的 20 行目标，返回供快照核对的预览序号。
+
+        三列依次为大 yaw、小 yaw、pitch 的目标位置，单位为 rad。以调用时刻为窗口起点，结束后保持末点。
+        """
+        stamp = time.monotonic_ns()
+        command = _preview_command(points, self._config)
+        command.input_time_ns = stamp
+        with self._lock:
+            self._publish(command)
+            return command.sequence
+
+    def clear_preview(self) -> None:
+        """清除预览并恢复键盘控制。"""
+        with self._lock:
+            if self._command.preview_count:
+                self._publish(UiMpcCommand())
+
+    def reset(self) -> None:
+        with self._lock:
+            self._publish(UiMpcCommand(), reset=True)
+
+
+class CppMpcWorker(_MpcClient):
+    """直接调用 C++ 工作线程。"""
+
+    def __init__(self, model: gd.TcrgModel, log_path: Path | str | None = None):
+        super().__init__()
+        self._lib = _worker_library()
+        self._worker = self._lib.tcrg_ui_mpc_worker_create(
+            ctypes.byref(model), ctypes.byref(self._config),
+            DEVICE_SHM.encode("utf-8"), ctypes.c_double(0.5),
+            None if log_path is None else str(log_path).encode("utf-8"))
+        if not self._worker:
+            self._raise_error()
+
+    def _send_command(self, command: UiMpcCommand) -> None:
+        if command.reset_sequence != self._command.reset_sequence:
+            result = self._lib.tcrg_ui_mpc_worker_reset(self._worker)
+        elif command.preview_count:
+            result = self._lib.tcrg_ui_mpc_worker_set_preview_at(
+                self._worker, command.preview[0], command.preview_count, command.sequence, command.input_time_ns)
+        elif self._command.preview_count and not any(command.directions):
+            result = self._lib.tcrg_ui_mpc_worker_set_preview_at(self._worker, None, 0, 0, 0)
+        else:
+            result = self._lib.tcrg_ui_mpc_worker_set_inputs_at(
+                self._worker, command.directions, command.input_time_ns)
+        if result != 0:
             self._raise_error()
 
     def snapshot(self) -> UiMpcSnapshot:
         snapshot = UiMpcSnapshot()
-        if _lib.tcrg_ui_mpc_worker_snapshot(self._worker, ctypes.byref(snapshot)) != 0:
-            self._raise_error()
-        if snapshot.error and snapshot.message:
-            raise RuntimeError(snapshot.message.decode("utf-8", errors="replace"))
-        return snapshot
+        sequence = ctypes.c_uint64()
+        with self._lock:
+            if self._lib.tcrg_ui_mpc_worker_snapshot_id(
+                    self._worker, ctypes.byref(snapshot), ctypes.byref(sequence)) != 0:
+                self._raise_error()
+            snapshot.preview_sequence = sequence.value
+        return _checked_snapshot(snapshot)
 
     def inject_torque(self, torque, seconds: float) -> None:
         values = (ctypes.c_double * 3)(*[float(value) for value in torque])
-        if _lib.tcrg_ui_mpc_worker_inject_torque(
-                self._worker, values, ctypes.c_double(seconds)) != 0:
-            self._raise_error()
-
-    def reset(self) -> None:
-        if _lib.tcrg_ui_mpc_worker_reset(self._worker) != 0:
-            self._raise_error()
+        with self._lock:
+            if self._lib.tcrg_ui_mpc_worker_inject_torque(
+                    self._worker, values, ctypes.c_double(seconds)) != 0:
+                self._raise_error()
 
     def close(self) -> None:
-        worker, self._worker = self._worker, None
-        if worker:
-            _lib.tcrg_ui_mpc_worker_destroy(worker)
+        with self._lock:
+            if not self._worker:
+                return
+            try:
+                if self._lib.tcrg_ui_mpc_worker_stop(self._worker) != 0:
+                    self._raise_error()
+            finally:
+                self._lib.tcrg_ui_mpc_worker_destroy(self._worker)
+                self._worker = None
 
     def _raise_error(self) -> None:
-        message = _lib.tcrg_ui_mpc_worker_last_error(self._worker)
+        message = (self._lib.tcrg_ui_mpc_worker_last_error(self._worker)
+                   or self._lib.tcrg_ui_mpc_worker_last_error(None))
         raise RuntimeError(message.decode("utf-8") if message else "未知错误")
 
 
@@ -238,77 +412,163 @@ def _find_service() -> str:
         "或用 GIMBAL_CONTROL_SERVICE 指定可执行文件路径")
 
 
-class CppMpcService:
-    """独立 C++ 控制进程的界面客户端；控制线程不在界面进程内运行。"""
+def _shared_view(shm: shared_memory.SharedMemory) -> UiMpcShared:
+    expected = ctypes.sizeof(UiMpcShared)
+    if shm.size != expected or len(shm.buf) != expected:
+        raise ValueError(f"控制共享内存尺寸应为 {expected} 字节，收到 {shm.size} 字节")
+    return UiMpcShared.from_buffer(shm.buf)
 
-    def __init__(self, model: gd.TcrgModel, log_path: Path | str | None = None):
-        self._config = _config_struct()
+
+class _SharedMpcTransport(_MpcClient):
+    """只管理界面新建的控制共享内存。"""
+
+    def __init__(self, *, no_exit_on_limit: bool = False):
+        super().__init__(no_exit_on_limit=no_exit_on_limit)
         self._shm = shared_memory.SharedMemory(create=True, size=ctypes.sizeof(UiMpcShared))
-        self._shared = UiMpcShared.from_buffer(self._shm.buf)
-        ctypes.memset(ctypes.addressof(self._shared), 0, ctypes.sizeof(UiMpcShared))
-        self._boot = Path("data") / f"ui_mpc_boot_{os.getpid()}.bin"
-        self._boot.parent.mkdir(parents=True, exist_ok=True)
-        self._boot.write_bytes(bytes(model) + bytes(self._config))
-        self._process = subprocess.Popen([
-            _find_service(), self._shm.name, "/bcl_serial_comm", str(self._boot),
-            "" if log_path is None else str(log_path), "0.5"])
         try:
-            deadline = time.monotonic() + 10.0
-            while not int(self._shared.ready):
-                if time.monotonic() > deadline:
-                    raise RuntimeError("C++ 控制进程未在 10 s 内就绪")
-                if self._process.poll() is not None:
-                    raise RuntimeError(f"C++ 控制进程启动失败，退出码 {self._process.returncode}")
-                time.sleep(0.005)
-            self.snapshot()
-        except Exception:
+            self._shared = _shared_view(self._shm)
+        except BaseException:
+            self._shm.close()
+            self._shm.unlink()
+            raise
+
+    @contextmanager
+    def _shared_lock(self):
+        # flock 保护独立打开的描述符。界面内的多个线程共用一个描述符，还需线程锁。
+        with self._lock:
+            fd = self._shm._fd
+            deadline = time.monotonic() + _SHARED_LOCK_TIMEOUT
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("等待控制共享内存锁超时") from None
+                    time.sleep(0.001)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def _send_command(self, command: UiMpcCommand) -> None:
+        with self._shared_lock():
+            self._shared.command = command
+
+    def _ready(self) -> bool:
+        with self._shared_lock():
+            return bool(self._shared.ready)
+
+    def snapshot(self) -> UiMpcSnapshot:
+        with self._shared_lock():
+            if not self._shared.ready:
+                raise RuntimeError("C++ 控制进程尚未发布快照")
+            snapshot = UiMpcSnapshot.from_buffer_copy(self._shared.snapshot)
+            snapshot.preview_sequence = self._shared.preview_sequence
+        return _checked_snapshot(snapshot)
+
+    def close(self) -> None:
+        with self._lock:
+            self._shared = None
+            shm, self._shm = self._shm, None
+            if shm is not None:
+                try:
+                    shm.close()
+                finally:
+                    shm.unlink()
+
+
+def _check_service_exit(status: int, code: int, message: bytes) -> None:
+    # 仅在进程退出后读取。普通快照可能因为界面持锁而停留在上一帧。
+    if status in (7, 9):
+        if status == 9 and (not code or code in _DEVICE_ERRORS):
+            reason = message.decode("utf-8", errors="replace")
+            raise MpcReleaseError(reason or "C++ 控制进程未能确认电控接管")
+        _check_error(code, message)
+    if status == 10:
+        raise RuntimeError("C++ 控制进程写入预览轨迹日志失败")
+    if status != 0:
+        raise RuntimeError(f"C++ 控制进程异常退出，退出码 {status}")
+
+
+class CppMpcService(_SharedMpcTransport):
+    """独立 C++ 控制进程的界面客户端。"""
+
+    def __init__(self, model: gd.TcrgModel, log_path: Path | str | None = None,
+                 *, no_exit_on_limit: bool = False, device_shm: str = DEVICE_SHM):
+        service = _find_service()
+        super().__init__(no_exit_on_limit=no_exit_on_limit)
+        self._process = None
+        self._reported_error = False
+        try:
+            Path("data").mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir="data", prefix="ui_mpc_boot_", suffix=".bin") as boot:
+                boot.write(bytes(model) + bytes(self._config))
+                boot.flush()
+                self._process = subprocess.Popen([
+                    service, self._shm.name, device_shm, boot.name,
+                    "" if log_path is None else str(log_path), "0.5", str(os.getpid()), _SERVICE_PROTOCOL])
+                deadline = time.monotonic() + 10.0
+                while not self._ready():
+                    if time.monotonic() > deadline:
+                        raise RuntimeError("C++ 控制进程未在 10 s 内就绪")
+                    if self._process.poll() is not None:
+                        self.close()
+                        raise RuntimeError("C++ 控制进程在就绪前结束")
+                    time.sleep(0.005)
+                self.snapshot()
+        except BaseException:
             self.close()
             raise
 
-    def set_inputs(self, inputs) -> None:
-        directions = [0, 0, 0]
-        joints = {0: 0, 2: 1, 3: 2}
-        for joint, sign in inputs:
-            if joint in joints:
-                directions[joints[joint]] = 1 if sign > 0 else -1
-        for index in range(3):
-            self._shared.directions[index] = directions[index]
-
     def snapshot(self) -> UiMpcSnapshot:
-        snapshot = UiMpcSnapshot()
-        ctypes.memmove(ctypes.byref(snapshot), ctypes.byref(self._shared.snapshot),
-                       ctypes.sizeof(UiMpcSnapshot))
-        if snapshot.error and snapshot.message:
-            raise RuntimeError(snapshot.message.decode("utf-8", errors="replace"))
-        return snapshot
-
-    def reset(self) -> None:
-        self._shared.reset = 1
+        with self._lock:
+            try:
+                snapshot = super().snapshot()
+                status = self._process.poll()
+                if status is not None:
+                    _check_service_exit(status, self._shared.final_error, self._shared.final_message)
+                    raise RuntimeError("C++ 控制进程已停止")
+                return snapshot
+            except RuntimeError:
+                self._reported_error = True
+                raise
 
     def close(self) -> None:
-        process, self._process = self._process, None
-        if process is not None:
-            self._shared.stop = 1
+        with self._lock:
+            process = self._process
             try:
-                process.wait(timeout=2.0)
-            except subprocess.TimeoutExpired:
-                process.terminate()
-                process.wait(timeout=2.0)
-        self._shared = None
-        shm, self._shm = getattr(self, "_shm", None), None
-        if shm is not None:
-            try:
-                shm.close()
+                if process is None:
+                    return
+                if process.poll() is None:
+                    try:
+                        with self._shared_lock():
+                            self._shared.stop = 1
+                    except TimeoutError:
+                        process.terminate()
+                try:
+                    status = process.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    process.terminate()
+                    status = process.wait(timeout=2.0)
+                if status != 7 or not self._reported_error:
+                    _check_service_exit(status, self._shared.final_error, self._shared.final_message)
             finally:
-                shm.unlink()
-        boot = getattr(self, "_boot", None)
-        if boot is not None and boot.exists():
-            boot.unlink()
+                if process is None or process.poll() is not None:
+                    self._process = None
+                    super().close()
 
 
 def observation_from_snapshot(snapshot: UiMpcSnapshot) -> dict:
-    """把 C++ 快照转换成界面统一使用的观测字典。"""
+    """把 C++ 快照转换成界面观测，预测位置只包含有效行。"""
+    _checked_snapshot(snapshot)
     return {
+        "prediction_count": snapshot.prediction_count,
+        "limit_flags": snapshot.limit_flags,
+        "preview_sequence": snapshot.preview_sequence,
+        "target": list(snapshot.target),
+        "server_time": float(snapshot.server_time),
+        "predicted_angle": [list(row) for row in snapshot.predicted_angle[:snapshot.prediction_count]],
         "angle": [float(value) for value in snapshot.angle],
         "velocity": [float(value) for value in snapshot.velocity],
         "torque": [float(value) for value in snapshot.torque],
@@ -326,9 +586,11 @@ class CppMpcEnvironment:
     """界面使用的现场设备环境：控制由 C++ 工作线程完成，这里只读取快照。"""
 
     def __init__(self, model: gd.TcrgModel, log_path: Path | str | None = None,
-                 service: bool = True):
-        self.mpc_worker = (CppMpcService(model, log_path=log_path) if service
-                           else CppMpcWorker(model, log_path=log_path))
+                 service: bool = True, *, no_exit_on_limit: bool = False):
+        if no_exit_on_limit and not service:
+            raise ValueError("超限测试需要独立的实机 MPC 控制服务")
+        self.mpc_worker = (CppMpcService(model, log_path=log_path, no_exit_on_limit=no_exit_on_limit)
+                           if service else CppMpcWorker(model, log_path=log_path))
         self.dt = float(mpc_config.CONTROL_DT)
         self.lock_available = False
         self.supports_base_acceleration = False
@@ -350,9 +612,15 @@ class CppMpcEnvironment:
 class CppMpcController:
     """现场设备界面的 MPC 控制器适配层；控制逻辑全部在 C++ 工作线程内。"""
 
-    def __init__(self, worker: CppMpcWorker):
+    def __init__(self, worker: CppMpcWorker | CppMpcService):
         self.worker = worker
         self.lock_angle = float(mpc_config.LOCK_ANGLE)
+
+    def set_preview(self, points) -> int:
+        return self.worker.set_preview(points)
+
+    def clear_preview(self) -> None:
+        self.worker.clear_preview()
 
     @property
     def target(self) -> list[float]:
@@ -376,4 +644,4 @@ class CppMpcController:
         return {"iterations": int(snapshot.solver_iterations),
                 "converged": bool(snapshot.solver_converged),
                 "loss": float(snapshot.solver_loss),
-                "sequence_id": 0}
+                "sequence_id": snapshot.preview_sequence}

@@ -4,8 +4,11 @@
 // 程序不依赖本机是否运行串口通信服务端：用到的共享内存名字永不创建。
 #include <cmath>
 #include <cstdio>
+#include <stdexcept>
 
-#include "device_ipc/device_ipc.h"
+#include "device_ipc/all_info.hpp"
+#include "device_ipc/field_calibration.hpp"
+#include "device_ipc/motor_limits.hpp"
 #include "device_ipc/roll_torque.hpp"
 
 namespace {
@@ -57,12 +60,48 @@ bool check_absent_server() {
         ok = false;
     }
 
+    try {
+        tcrg::device::last_all_info(device);
+        printf("[失败] 更新失败后返回了串口通信快照\n");
+        ok = false;
+    } catch (const std::logic_error& error) {
+        ok = ok && has_text(error.what());
+    }
+    TcrgImuFeedback imu{};
+    if (!tcrg_device_ipc_imu_feedback(device, &imu) || !tcrg_device_ipc_imu_feedback(device, nullptr) ||
+        !tcrg_device_ipc_imu_feedback(nullptr, &imu)) {
+        printf("[失败] 缺少有效快照时返回了 IMU 数据\n");
+        ok = false;
+    }
     const double torque[4] = {0.0, 0.0, 0.0, 0.0};
     if (tcrg_device_ipc_write_torque(device, torque) == 0) {
         printf("[失败] tcrg_device_ipc_write_torque：服务端缺席时期望返回非 0，实际返回 0\n");
         ok = false;
     }
 
+    int overspeed = 1;
+    if (tcrg_device_ipc_write_torque_warn_overspeed(device, torque, &overspeed) == 0 || overspeed ||
+        tcrg_device_ipc_write_torque_warn_overspeed(device, torque, nullptr) == 0) {
+        printf("[失败] 允许超速告警时接受了无效设备快照或空输出参数\n");
+        ok = false;
+    }
+    int warnings = -1;
+    if (tcrg_device_ipc_write_torque_warn_motion(device, torque, &warnings) == 0 || warnings ||
+        tcrg_device_ipc_write_torque_warn_motion(device, torque, nullptr) == 0) {
+        printf("[失败] 允许运动告警时接受了无效设备快照或空输出参数\n");
+        ok = false;
+    }
+    TcrgDeviceWriteReview review{1, 1., 1.};
+    if (tcrg_device_ipc_write_torque_review_motion(device, torque, &review) == 0 ||
+        review.warnings || review.roll_angle || review.roll_speed ||
+        tcrg_device_ipc_write_torque_review_motion(device, torque, nullptr) == 0) {
+        printf("[失败] 发送失败后残留了复核结果或允许省略结果\n");
+        ok = false;
+    }
+    if (tcrg_device_ipc_release(device) != 0 || tcrg_device_ipc_release(device) != 0) {
+        printf("[失败] 只读句柄交还操作应无副作用\n");
+        ok = false;
+    }
     tcrg_device_ipc_reset(device);
     tcrg_device_ipc_destroy(device);
     return ok;
@@ -141,16 +180,11 @@ bool check_solver_configuration() {
     return ok;
 }
 
-// 检查 4：roll 固定模式下的力矩屏蔽，其余分量与关闭模式后的写入保持不变
+// 检查 4：写入前始终屏蔽 roll，其余分量保持不变。
 bool check_roll_torque_mask() {
     bool ok = true;
     double torque[4] = {1.0, 2.0, 3.0, 4.0};
-    tcrg::device::mask_locked_roll_torque(torque, false);
-    if (torque[1] != 2.0) {
-        printf("[失败] roll 未固定时力矩被改动：roll = %.3f，期望 2.000\n", torque[1]);
-        ok = false;
-    }
-    tcrg::device::mask_locked_roll_torque(torque, true);
+    tcrg::device::mask_locked_roll_torque(torque);
     const double expected[4] = {1.0, 0.0, 3.0, 4.0};
     for (int index = 0; index < 4; ++index) {
         if (torque[index] != expected[index]) {
@@ -160,7 +194,7 @@ bool check_roll_torque_mask() {
         }
     }
     double nan_torque[4] = {0.1, std::nan(""), 0.2, 0.3};
-    tcrg::device::mask_locked_roll_torque(nan_torque, true);
+    tcrg::device::mask_locked_roll_torque(nan_torque);
     if (nan_torque[1] != 0.0) {
         printf("[失败] roll 固定时非有限 roll 分量未被置零\n");
         ok = false;
@@ -168,10 +202,88 @@ bool check_roll_torque_mask() {
     return ok;
 }
 
+bool check_motor_limits() {
+    using tcrg::device::motor_limit;
+    const double invalid = std::nan("");
+    if (motor_limit(-1.0522, -.4956, {-8., 8., -8.}, 8., 64, .024, -8.) ||
+        motor_limit(1.0046, .268, {8., -8., 8.}, 8., 64, .024, 8.)) return false;
+    for (const double yaw : {-1.05221, 1.00461, 5.21247, invalid})
+        if (!motor_limit(yaw, 0., {}, 8., 20, .024, 0.)) return false;
+    for (const double pitch : {-.49561, .26801, invalid})
+        if (!motor_limit(0., pitch, {}, 8., 20, .024, 0.)) return false;
+    for (int axis = 0; axis < 3; ++axis) {
+        std::array<double, 3> speed{};
+        for (const double value : {-8.001, 8.001, invalid}) {
+            speed[axis] = value;
+            const auto limit = motor_limit(0., 0., speed, 8., 20, .024, 0.);
+            if (!limit || !limit.blocks_write(0, true) || !limit.blocks_write(TCRG_DEVICE_WARN_MOTION, false) ||
+                limit.blocks_write(TCRG_DEVICE_WARN_SPEED, true) == std::isfinite(value) ||
+                limit.blocks_write(TCRG_DEVICE_WARN_MOTION, true) == std::isfinite(value)) return false;
+        }
+    }
+    for (double yaw : {-1.05221, 0., 1.00461}) for (double pitch : {-.49561, 0., .269851}) {
+        for (double position : {.017, .024, .031}) for (double speed : {-8.001, 0., 8.001}) {
+            const int flags = (yaw ? TCRG_DEVICE_WARN_SMALL_YAW : 0) | (pitch ? TCRG_DEVICE_WARN_PITCH : 0) |
+                              (position != .024 ? TCRG_DEVICE_WARN_ROLL_ANGLE : 0) |
+                              (speed ? TCRG_DEVICE_WARN_ROLL_SPEED : 0);
+            if (!flags) continue;
+            for (double rate : {0., -9.}) {
+                const auto limit = motor_limit(yaw, pitch, {0., 0., rate}, 8., 64, position, speed);
+                if (!limit || limit.warnings != (flags | (rate ? TCRG_DEVICE_WARN_SPEED : 0)) ||
+                    !limit.blocks_write(0, true) || !limit.blocks_write(TCRG_DEVICE_WARN_SPEED, true) ||
+                    !limit.blocks_write(TCRG_DEVICE_WARN_MOTION, false) || limit.blocks_write(TCRG_DEVICE_WARN_MOTION, true))
+                    return false;
+            }
+        }
+    }
+    const auto hot = motor_limit(1.01, .269851, {10., 0., 0.}, 8., 65, .031, 8.01);
+    for (const auto& fault : {hot, motor_limit(5.21247, .269851, {9., 0., 0.}, 8., 20, .031, -9.),
+                              motor_limit(-1.06, -5.2, {}, 8., 20, .031, 0.),
+                              motor_limit(invalid, .269851, {}, 8., 20, .024, 0.),
+                              motor_limit(1.01, .269851, {invalid, 0., 0.}, 8., 20, .031, 8.5),
+                              motor_limit(0., .269851, {}, 8., 20, invalid, 8.5),
+                              motor_limit(0., .269851, {}, 8., 20, .031, invalid)})
+        if (fault.warnings || !fault.blocks_write(TCRG_DEVICE_WARN_MOTION, true)) return false;
+    const auto fast = motor_limit(0., 0., {0., 0., -8.25}, 8., 20, .024, 0.);
+    const auto fault = motor_limit(0., invalid, {9., 0., 0.}, 8., 65, .024, 0.);
+    return hot && hot.measured == 65 && fast && fast.measured == -8.25 &&
+           fast.message().find("-8.250000 rad/s") != std::string::npos &&
+           fault && !std::isfinite(fault.measured);
+}
+
+bool check_calibration() {
+    using namespace tcrg::device;
+    constexpr double h = 1.e-6;
+    if (std::abs(calibrated_pitch(0., 0., 0., 0.).angle + .0351408) > 1.e-10) return false;
+    for (double s : {-1.0522, -.571, -.42, 0., .23, .551, 1.0046}) {
+        if (calibrated_pitch(s, .198, 0., 0.).angle < .153 ||
+            calibrated_pitch(s, -.4256, 0., 0.).angle > -.4256) return false;
+        for (double p : {-.4956, -.388, -.21, 0., .167, .188, .268}) {
+            const auto f = calibrated_pitch(s, p, .51, -.73);
+            const double before = calibrated_pitch(s-.51*h, p+.73*h, 0., 0.).angle;
+            const double after = calibrated_pitch(s+.51*h, p-.73*h, 0., 0.).angle;
+            const double gain = calibrated_pitch(s, p, 0., 1.).velocity;
+            if (!(std::abs(f.velocity - (after-before)/(2.*h)) < 1.e-7 &&
+                  gain > .95 && gain < 1.05 && std::abs(f.angle-p) < .048)) return false;
+            JointMeasurement joints{{0., .024, s, p}, {0., .1, .51, -.73}};
+            ImuMeasurement imu{};
+            imu.euler_pitch = f.angle;
+            imu.euler_roll = std::asin(std::sin(f.roll_projection)/std::cos(imu.euler_pitch));
+            calibrate_measurement(imu, joints);
+            const double projection = std::sin(imu.euler_roll)*std::cos(imu.euler_pitch);
+            if (joints.angle[1] != kCalibratedRoll || joints.velocity[1] != 0. ||
+                joints.angle[3] != f.angle || joints.velocity[3] != f.velocity ||
+                std::abs(projection - std::sin(kCalibratedRoll)*std::cos(s)) > 1.e-12) return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 int main() {
-    bool ok = true;
+    bool ok = check_calibration();
+    if (!ok) printf("[失败] 多姿态标定、速度或重力投影错误\n");
     if (!check_rejected_name("")) {
         ok = false;
     }
@@ -182,6 +294,10 @@ int main() {
         ok = false;
     }
     if (!check_solver_configuration()) {
+        ok = false;
+    }
+    if (!check_motor_limits()) {
+        printf("[失败] 电机行程、速度或温度保护边界错误\n");
         ok = false;
     }
     if (!check_roll_torque_mask()) {

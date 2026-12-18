@@ -1,4 +1,4 @@
-"""BirdCamLink ipc_client 的 ctypes 绑定：读取现场设备快照并写入四轴纯力矩。
+"""BirdCamLink ipc_client 的 ctypes 绑定，支持读取现场设备快照和三轴力矩控制。
 
 库文件按以下顺序查找：
   1. 环境变量 GIMBAL_DEVICE_IPC_LIB
@@ -34,6 +34,24 @@ class TcrgDeviceObservation(ctypes.Structure):
     ]
 
 
+class TcrgMotorFeedback(ctypes.Structure):
+    """与上一次观测对应的原始电机反馈，字段顺序与 device_ipc.h 一致。"""
+
+    _fields_ = [
+        ("angle", ctypes.c_double * 4),
+        ("velocity", ctypes.c_double * 4),
+        ("last_write_time", ctypes.c_double),
+        ("roll_command", ctypes.c_double),
+        ("temperature", ctypes.c_int * 4),
+        ("roll_torque_mode", ctypes.c_int),
+        ("host_control", ctypes.c_int),
+        ("capture_active", ctypes.c_int),
+        ("head_pitch", ctypes.c_double),
+        ("head_roll", ctypes.c_double),
+        ("head_pitch_rate", ctypes.c_double),
+    ]
+
+
 def _find_library() -> str:
     environment = os.environ.get("GIMBAL_DEVICE_IPC_LIB")
     if environment:
@@ -65,9 +83,14 @@ _lib.tcrg_device_ipc_reset.restype = None
 _lib.tcrg_device_ipc_update.argtypes = [ctypes.c_void_p,
                                        ctypes.POINTER(TcrgDeviceObservation)]
 _lib.tcrg_device_ipc_update.restype = ctypes.c_int
+_lib.tcrg_device_ipc_motor_feedback.argtypes = [ctypes.c_void_p,
+                                               ctypes.POINTER(TcrgMotorFeedback)]
+_lib.tcrg_device_ipc_motor_feedback.restype = ctypes.c_int
 _lib.tcrg_device_ipc_write_torque.argtypes = [ctypes.c_void_p,
                                              ctypes.POINTER(ctypes.c_double)]
 _lib.tcrg_device_ipc_write_torque.restype = ctypes.c_int
+_lib.tcrg_device_ipc_release.argtypes = [ctypes.c_void_p]
+_lib.tcrg_device_ipc_release.restype = ctypes.c_int
 _lib.tcrg_device_ipc_set_tilt_time_constant.argtypes = [ctypes.c_void_p, ctypes.c_double]
 _lib.tcrg_device_ipc_set_tilt_time_constant.restype = ctypes.c_int
 _lib.tcrg_device_ipc_set_yaw_time_constant.argtypes = [ctypes.c_void_p, ctypes.c_double]
@@ -76,14 +99,20 @@ _lib.tcrg_device_ipc_set_roll_lock.argtypes = [ctypes.c_void_p, ctypes.c_double]
 _lib.tcrg_device_ipc_set_roll_lock.restype = ctypes.c_int
 _lib.tcrg_device_ipc_clear_roll_lock.argtypes = [ctypes.c_void_p]
 _lib.tcrg_device_ipc_clear_roll_lock.restype = ctypes.c_int
+_lib.tcrg_device_ipc_set_field_calibration.argtypes = [ctypes.c_void_p, ctypes.c_int]
+_lib.tcrg_device_ipc_set_field_calibration.restype = ctypes.c_int
 _lib.tcrg_device_ipc_last_error.argtypes = []
 _lib.tcrg_device_ipc_last_error.restype = ctypes.c_char_p
 
 
-def _error() -> RuntimeError:
+class DeviceFeedbackError(RuntimeError):
+    """设备尚无有效快照，包括失联、超时与非有限反馈。"""
+
+
+def _error(kind: type[RuntimeError] = RuntimeError) -> RuntimeError:
     message = _lib.tcrg_device_ipc_last_error()
     text = message.decode("utf-8") if message else "未知错误"
-    return RuntimeError(text)
+    return kind(text)
 
 
 class Device:
@@ -120,16 +149,20 @@ class Device:
         if result != 0:
             raise _error()
 
+    def set_field_calibration(self, enabled: bool = True) -> None:
+        """切换本车的静态标定，并清空估计历史。只影响测量坐标。"""
+        if _lib.tcrg_device_ipc_set_field_calibration(self._require(), int(enabled)):
+            raise _error()
+
     def set_roll_lock(self, roll_angle: float) -> None:
-        """开启 roll 固定模式并指定固定角度（rad），该关节角不参与一致性吸收；
-        之后写入的 roll 力矩被置零，直到调用 clear_roll_lock。"""
+        """开启 roll 固定模式并指定固定角度（rad），该关节角不参与一致性吸收。"""
         result = _lib.tcrg_device_ipc_set_roll_lock(self._require(),
                                                     ctypes.c_double(float(roll_angle)))
         if result != 0:
             raise _error()
 
     def clear_roll_lock(self) -> None:
-        """关闭 roll 固定模式，恢复 roll 力矩写入。"""
+        """关闭姿态估计的 roll 固定模式。roll 力矩指令始终为零。"""
         result = _lib.tcrg_device_ipc_clear_roll_lock(self._require())
         if result != 0:
             raise _error()
@@ -141,13 +174,21 @@ class Device:
         """
         observation = TcrgDeviceObservation()
         result = _lib.tcrg_device_ipc_update(self._require(), ctypes.byref(observation))
+        if 2 <= result <= 8:
+            raise _error(DeviceFeedbackError)
         if result != 0:
             raise _error()
         return observation
 
+    def motor_feedback(self) -> TcrgMotorFeedback:
+        """返回最近一次 update 的原始电机与头部反馈，不触发采样或写入。"""
+        feedback = TcrgMotorFeedback()
+        if _lib.tcrg_device_ipc_motor_feedback(self._require(), ctypes.byref(feedback)):
+            raise _error()
+        return feedback
+
     def write_torque(self, torque) -> None:
-        """写入四个轴的纯力矩控制，torque 为长度 4 的可迭代对象；
-        roll 固定模式下 roll 分量在写入前被置零。"""
+        """写入力矩，torque 为长度 4 的可迭代对象。IPC 始终将 roll 力矩指令置零。"""
         values = [float(value) for value in torque]
         if len(values) != 4:
             raise ValueError("torque 长度必须为 4")
@@ -156,13 +197,21 @@ class Device:
         if result != 0:
             raise _error()
 
+    def release(self) -> None:
+        """交还控制权并保留读取能力。未写入力矩或已经交还时不执行操作。"""
+        if _lib.tcrg_device_ipc_release(self._require()) != 0:
+            raise _error()
+
     def close(self) -> None:
-        """释放句柄，重复调用不产生副作用。"""
+        """先交还控制权，再销毁句柄。重复关闭不产生副作用。"""
         handle = getattr(self, "_handle", None)
         if not handle:
             return
-        self._handle = None
-        _lib.tcrg_device_ipc_destroy(handle)
+        try:
+            self.release()
+        finally:
+            self._handle = None
+            _lib.tcrg_device_ipc_destroy(handle)
 
     def __del__(self):
         try:

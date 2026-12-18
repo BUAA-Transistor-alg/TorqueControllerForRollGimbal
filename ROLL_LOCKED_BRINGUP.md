@@ -1,206 +1,220 @@
 # roll 轴锁定现场设备部署流程
 
-## 1 起点与结果
+## 1 启动前检查
 
-本文件从现场设备交付状态开始：roll 关节已经由机械机构锁定，电控与上位机通信正常，上位机能够接管四个关节的纯力矩控制。机械锁紧机构的检查与装配质量不属于本流程的范围。
+本流程适用于 roll 已机械锁定、使用本车标定参数的云台。上位机控制大 yaw、小 yaw、pitch，关节观测仍按大 yaw、roll、小 yaw、pitch 排列。**roll 的保持依靠机械锁。IPC 始终将 roll 设为 `AXIS_MODE_TORQUE_ONLY`，指令为 0 N·m。** 零力矩指令不表示电机失能。
 
-部署完成后需要交付：
+- 确认机械锁、负载安装、运动空间和现场急停路径。机械锁松动、原始读数异常或设备与标定不匹配时停止操作。
+- 参照[项目构建说明](<README.md>)完成同一版本的 Python 绑定、动态库和 `gimbal_control_service` 的部署。确认 [默认模型](<data/roll_locked_model_real.npz>) 可读、日志目录可写。[界面](<python/visualization/ui.py>)会自动创建控制服务进程。
+- 确认 `bcl_serial_comm_server` 正在发布 `/bcl_serial_comm`。电控必须允许上位机控制，快门与镜头加热通道须空闲。开始写入前，小 yaw、pitch 应处于电控内环模式，大 yaw、roll 处于纯力矩零输出模式。
+- [IPC 客户端](<src/device_ipc/device_client.cpp>)允许多个读取方。使用本客户端的写入方通过文件锁互斥，其他直接写共享内存的程序可能绕过该锁。接管前还会检查服务端的空闲指令和最近写入时间。有写入记录时，距上次写入至少需要 1 s。发现控制权冲突时停止操作，核实控制来源。
 
-- 新交付云台的 56 个原始参数模型，物理可行，在验证数据上的分时间步开环误差满足第 10 节门槛；
-- 控制器按三自由度模型运行，roll 力矩恒为 0，其余三轴逐轴限幅；
-- 采集数据、模型文件、配置与验收记录归档。
+## 2 只读检查与现场入口
 
-## 2 阶段
+### 2.1 只读检查
 
-```mermaid
-flowchart TD
-    A[接管与通信] --> B[锁定角与坐标状态]
-    B --> C[先验参数与离线校验]
-    C --> D[静态力矩检查]
-    D --> E[底盘姿态滤波整定]
-    E --> F[现场设备数据采集]
-    F --> G[参数辨识]
-    G --> H[模型校验]
-    H --> I[控制器接入]
-    I --> J[现场设备验收]
+[状态查看程序](<python/read_device_state.py>)读取实机快照并显示关节角、角速度、回读力矩、底盘姿态、`server_time`、`mcu_age` 和 `imu_age`。以下命令只读取一次，不会接管控制权。
+
+```bash
+python3 python/read_device_state.py --samples 1
 ```
 
-每个阶段的检查项全部通过后才进入下一阶段。
+单帧可检查数据是否有限、数据年龄是否正常、roll 回读力矩是否为零。检查时间戳更新情况时需要连续多帧，`--samples` 指定采样次数。普通 `Device` 的姿态观测默认关闭现场标定。机械锁保护使用原始电机反馈，不能根据界面的固定 roll 显示值推断机械锁状态。
 
-## 3 接管与通信
+### 2.2 启动三轴位置预览
 
-### 3.1 接管
+**下列命令会接管实机。** 在仓库根目录执行，完整保留两个参数。单独指定 `--device` 会进入直接力矩模式。`--direct` 仅关闭图形界面，仍可能访问实机。
 
-- 上位机通过 `write_torque` 接管四个关节的纯力矩控制。每次写包把四个轴（含 roll）的模式设为 `AXIS_MODE_TORQUE_ONLY`，目标位置与目标速度写 0（[device_client.cpp:44](src/device_ipc/device_client.cpp#L44)）。
-- 接管之后的所有阶段，roll 力矩都写 0，roll 轴的保持由机械锁承担。0 力矩指令不等于电机失能，roll 电机仍在使能状态下按 0 力矩闭环。
-- 接管时先写零力矩；`FieldGimbalEnv.reset()` 会写零力矩并读取一个数据帧。
-- 仓库的仿真后端在 roll 锁定时丢弃第 2 个力矩分量（[gimbal_env.py:194](python/gimbal_env.py#L194)），现场设备后端不会丢弃；`set_roll_lock` 之后 IPC 在写入电控之前把 roll 分量置零（[roll_torque.hpp](include/device_ipc/roll_torque.hpp)），控制器与采集程序即使给出非零值也发不出去。控制器与采集程序仍按 0 写，便于状态记录和两个后端保持一致。
-
-### 3.2 通信自检
-
-- 创建 `Device`，连续调用 `update` 1000 次，检查 `angle`、`velocity`、`torque` 全部有限，`server_time` 单调递增，不出现超时错误。
-- 记录 60 s 静止数据，统计相邻数据帧的 `server_time` 间隔、`mcu_age` 与 `imu_age` 的分布。采集程序的超时阈值设为自检中正常值上界的 2 倍。
-- `write_torque` 写零力矩后，`observation.torque` 各分量应在零附近；逐步施加小力矩，确认回读值与指令一致。
-- 在台架上确认急停与失能路径：任意时刻切断后四轴输出零力矩；确认上位机异常退出时电控的行为（零力矩或失能）。
-
-### 3.3 力矩通道
-
-- 采集记录的三轴力矩 `tau` 取每个控制周期写入的限幅后指令，它对应从该采样点到下一个采样点的区间。`observation.torque` 的回读值另存为附加字段，用于检查电控执行、逐轴限幅与通道延迟。
-- 回读相对指令存在固定延迟时，按延迟把回读移位后再比较；辨识使用与状态时间对应的写入指令。
-- 控制器与采集程序按 [params.py](python/params.py) 的 `AXIS_TORQUE_LIMIT` 逐轴限幅：大 yaw 6.561、roll 6.640、小 yaw 2.000、pitch 3.992 N·m。roll 上限在这里只作为通道约束，实际指令恒为 0。
-- `FieldGimbalEnv` 的统一兜底限幅默认 10 N·m，高于四轴上限，不能代替逐轴限幅。
-- 首次接管把兜底限幅临时降到 1 N·m 以内，完成第 4 节的状态检查后恢复为默认值 10 N·m。
-
-## 4 锁定角与坐标状态
-
-### 4.1 锁定角
-
-- `reset()` 之后的第一帧姿态滤波尚未生效，`angle` 是原始关节角。在静止状态用 `FieldGimbalEnv.reset()` 返回的 `angle[1]` 作为锁定角 $\theta_r$（直接使用 `Device` 接口时，`reset()` 后第一次 `update` 的结果相同），调用 `device.set_roll_lock(θ_r)`；此后 `angle[1]` 恒等于 $\theta_r$，`velocity[1]` 接近零。
-- `set_roll_lock` 同时开启 IPC 的 roll 力矩屏蔽：之后每次 `write_torque` 的 roll 分量在写入电控前被置零，任何调用方都发不出非零 roll 力矩；`clear_roll_lock` 恢复写入。本拍摄车全程锁定，不调用 `clear_roll_lock`。设置之前只写零力矩，屏蔽从设置之后生效。
-- 采集与控制使用同一个 $\theta_r$；每段数据的 `locked_angle` 记录这个值。
-- 现场设备只有一个锁定角时，全部数据共用这个值；交付状态能更换锁定角时，每个角度都按同样方式读取并记录。
-- roll 的零位与方向由交付状态保证，上位机不给 roll 施加测试力矩，只使用读数。模型按 DYNAMICS.md 定义零位：$\theta_2=0$ 时 roll 轴与上一级轴平行同向；采集与控制使用同一零位定义下的 $\theta_r$。
-
-### 4.2 坐标与符号
-
-- 世界系 x 向右、y 向前、z 向上；关节顺序为大 yaw、roll、小 yaw、pitch；关节轴 $a_1=(0,0,1)$、$a_2=(0,1,0)$、$a_3=(0,0,1)$、$a_4=(1,0,0)$；正力矩绕 $+a_j$。
-- 三个受控关节的方向：逐个关节施加小幅正力矩，确认角速度与 $+a_j$ 同向。roll 在锁定状态不加力矩，方向由交付状态保证。
-- 零位：三个受控关节回到机械零位时编码器读数应为 0（在编码器量化误差内）。存在固定偏置时，在电控或上位机统一修正，采集、姿态滤波与控制使用同一套角度。
-- 安装偏置 o1..o4 是相邻轴之间的平移量，不能用于补偿关节角的零位。
-- 头部 IMU 的姿态与安装方向在姿态滤波阶段用静止数据检查。
-
-### 4.3 时间
-
-- `server_time` 单调，相邻数据帧间隔在 10 ms 附近；抖动超过自检上界的时段不采集。
-
-## 5 先验参数与离线校验
-
-- 按新交付云台 CAD 质量属性填写 [params.py](python/params.py) 的 `MASSES`、`COM`、`INERTIA`、`JOINT_OFFSETS`、`DAMPING`、`GRAVITY`；按电控更新 `AXIS_TORQUE_LIMIT`；按机械更新 [gimbal_env.py](python/gimbal_env.py) 的 `JOINT_LIMITS` 与 PID 增益初值。
-- 检查参数物理可行：质量为正；每个刚体的 3×3 惯量对称正定并满足三角不等式；由 $(m,h,I_o)$ 组装的 4×4 伪惯量矩阵半正定。
-- 关节安装偏置 o1..o4 由 CAD 或装配测量给出。辨识过程不更新安装偏置，装配与 CAD 的偏差会直接进入回归矩阵。
-- 阻尼初值 0.01 N·m·s/rad 只作为参考模型与物理修复的先验，最终值由辨识给出。
-- 运行 `./build_with_params.sh` 构建，再运行 `ctest --test-dir build --output-on-failure`（13 个离线校验）与 `python3 tests/roll_locked_identification_check.py`，确认库与 Python 绑定正常。
-
-## 6 静态力矩检查
-
-### 6.1 零力矩接管
-
-- 用 `FieldGimbalEnv` 写零力矩，roll 保持机械锁定；手动缓慢转动三个受控关节，逐点记录 `angle`、`velocity` 与 `torque`。
-- 用同一状态调用 `inverse_dynamics`（加速度为零）得到模型偏置力矩，逐点比较符号与量级。符号相反说明零位或方向错误；某个姿态下偏差明显说明几何或重力项有问题。
-- 零力矩下缓慢转动的实测力矩主要来自摩擦与阻尼。实测力矩与模型偏置力矩的差值就是未建模的摩擦量级，作为后续辨识残差的预期。
-
-### 6.2 重力项
-
-- 把拍摄车停在若干不同坡度与坡向的位置（坡道、垫块、转台），roll 锁定，三个关节静止；读取 $\lambda$、$\gamma$、$\psi$ 与实测力矩，与模型在同一状态下的偏置力矩比较。
-- 三个以上姿态的符号与量级都一致后，重力项与底盘姿态反解才可用于辨识。
-
-### 6.3 摩擦与传动间隙
-
-- 缓慢正反转动每个受控关节，记录力矩与角速度。库仑摩擦表现为速度换向时的力矩跳变，传动间隙表现为小力矩下角度不跟随。
-- 这两项不进入模型，记录其量级。
-
-## 7 底盘姿态滤波整定
-
-- 接口为 `device.set_tilt_time_constant(τ_tilt)` 与 `device.set_yaw_time_constant(τ_yaw)`；[chassis_pose.hpp:43-46](include/device_ipc/chassis_pose.hpp#L43-L46) 的默认值为 1.0 s 与 0.2 s。`reset()` 清除滤波状态，保留两个时间常数与 roll 固定配置。
-- 静止 60 s：记录 $\lambda$、$\gamma$、$\psi$ 与 yaw 角速度，检查噪声与缓慢漂移；IMU 安装方向错误时，拍摄车静止而底盘姿态会出现与坡度不符的倾斜。
-- 缓慢转动底盘：检查 $\psi$ 的跟随滞后与 yaw 角速度的噪声。时间常数过大时 $\psi$ 滞后明显，过小时 $\psi$ 抖动。
-- 采集使用 `observation.angle`（一致性修正后的角度）与 `slope_angle`、`slope_direction`、`base_yaw`；采集与控制使用同一套输出，不混用原始编码器角度。
-- roll 固定模式下 roll 关节角不参与一致性修正，其余三个关节与底盘姿态修正承担偏差，roll 输出等于指定值。
-- 采集期间底盘静止，滤波延迟不影响动力学输入；控制器运行时滤波延迟进入模型输入，时间常数按控制带宽整定。
-
-## 8 现场设备数据采集
-
-### 8.1 采集条件
-
-- 底盘静止：将拍摄车停稳并支撑，停在坡道、垫块或转台上改变 $\lambda$ 与 $\gamma$；每个分段内 $\lambda$、$\gamma$、$\psi$ 恒定。
-- 采集期间 yaw 角速度、yaw 角加速度与底盘线加速度接近零。当前辨识脚本按每个分段的常量底盘姿态构造回归行，不接收逐帧底盘运动；拍摄车行驶中采集需要另外记录这些量并扩展回归行。
-- 三轴闭环跟踪参考轨迹，roll 力矩为 0。小 yaw 与 pitch 的硬限位取手动遥控端点（小 yaw -1.0822 到 +1.0346 rad，pitch -0.5256 到 +0.2980 rad）两侧各收 0.03 rad：小 yaw -1.0522 到 +1.0046 rad，pitch -0.4956 到 +0.2680 rad。采集目标序列的范围在硬限位内侧再收 0.07 rad：小 yaw -0.9822 到 +0.9346 rad，pitch -0.4256 到 +0.1980 rad。
-- 锁定角按第 4.1 节取得。只有一个锁定角时，全部 24 个分段共用该值；交付状态能更换锁定角时，每个角度都采集，分段数在各角度之间分配。
-- 每个分段 300 个采样点、10 ms 周期；分段总数 24 个。
-
-### 8.2 参考轨迹
-
-- 沿用 [collect_roll_locked.py:95](python/acquisition/collect_roll_locked.py#L95) 的三种参考：静态、阶跃与多正弦；大 yaw 用 0.5 到 3 rad/s 的多正弦，频率再高会通过耦合把其余关节推出限位。
-- 现场设备不能设置初始位姿。每个分段开始前静止，记录实测三轴角度与零速度，把参考轨迹整体平移到实测首点，避免起始大误差与超调。
-- 参考幅值按参考类型缩放到限位内并留余量（多正弦留 10% 到 12%）。目标按实测首点平移后，再以首点为中心缩放并填满小 yaw 与 pitch 的安全区间（硬限位内侧 0.07 rad）；起始点落在安全区间外时丢弃该段重采。
-- 跟踪用 PID（不含前馈），增益按第 5 节更新。
-
-### 8.3 采集循环
-
-现场设备采集直接运行 [collect_roll_locked_real.py](python/acquisition/collect_roll_locked_real.py)；它复用 [collect_roll_locked.py](python/acquisition/collect_roll_locked.py) 的参考轨迹函数，PID 形式与仿真采集相同，读写走 `Device` 的 `update` 与 `write_torque`。接管时完成 `reset()` 与 `set_roll_lock(θ_r)`，之后 `θ_r` 不再改变。每个分段开始前大 yaw 保持当前角、小 yaw 到 0、pitch 到 -0.1，用 PID 保持 `hold-points` 个采样点，读取初始状态。实际采样中小 yaw 或 pitch 一旦超出硬限位，立即写零力矩、丢弃该段，并用新参考重采，最多 6 次；连续 6 次失败则报错。每个采样点执行：
-
-1. 调用 `update` 读一个数据帧，得到该时刻的 `angle`、`velocity`、`slope_angle`、`slope_direction`、`base_yaw`、`server_time`（直接使用 `Device` 接口时同时取 `mcu_age` 与 `imu_age`），以及上一周期执行的 `torque` 回读；
-2. 用 `angle`、`velocity` 计算 PID，得到从该采样点到下一个采样点的三轴力矩，roll 分量置 0；
-3. 逐轴限幅后调用 `write_torque([τ1, 0, τ3, τ4])`；
-4. 记录 `q[k]`、`qdot[k]` 为该时刻状态，`tau[k]` 为第 3 步写入的限幅后力矩；`slope_angle`、`slope_direction`、`base_yaw` 每个分段取一次，`initial_angle`、`initial_velocity` 取该分段首点；
-5. 记录 `torque` 回读与数据年龄。
-
-```
-python3 python/acquisition/collect_roll_locked_real.py \
-  --segments 24 --points 300 --output data/roll_locked_data_real.npz
+```bash
+python3 python/visualization/ui.py --device --mode mpc
 ```
 
-### 8.4 保存字段
+[界面配置](<python/mpc/ui_mpc_config.py>)默认启用 `PREVIEW_CONTROL=True`。独立的 [C++ 控制服务](<src/gimbal_control/ui_mpc_service.cpp>)读取本车模型与配置，[工作线程](<src/gimbal_control/ui_mpc_worker.cpp>)启用平地标定映射并检查初始反馈。控制器以当前位形和回读力矩初始化，目标受第 5 节的范围限制。初始状态在目标范围之外时，目标会被限制到最近的边界。
 
-- `q`、`qdot`：形状 (segments, points, 3)，顺序为大 yaw、小 yaw、pitch；
-- `tau`：形状 (segments, points, 3)，`tau[k]` 为从 `q[k]` 到 `q[k+1]` 区间的限幅后力矩指令；
-- `locked_angle`：形状 (segments,)；
-- `terrain`：形状 (segments, 2)，坡度角与坡向；
-- `base_yaw`：形状 (segments,)；
-- `initial_angle`、`initial_velocity`：形状 (segments, 3)，取该分段首个采样点的实测值；
-- `dt`、`points`、`gravity`；
-- `mass`、`com`、`inertia`、`joint_offsets`、`damping`：新交付云台的 CAD 先验，[roll_locked_fit.py:88](python/identification/roll_locked_fit.py#L88) 的 `load_dataset` 要求这些字段；辨识过程不把它们当作真值，参考模型由 `--reference` 指定，这些字段用于数据校验与记录；
-- 附加字段：`torque_readback`、`server_time`、`mcu_age`、`imu_age`、版本号，供数据检查使用，辨识脚本不读取。
+| 按键 | 现场预览模式的操作 |
+| --- | --- |
+| `1 / 2` | 增加或减小大 yaw 目标角 |
+| `5 / 6` | 增加或减小小 yaw 目标角 |
+| `7 / 8` | 增加或减小 pitch 目标角 |
+| `r` | 清除按键方向和预览序列，按当前位形重新初始化，继续控制 |
+| `q` 或 `Esc` | 停止控制并请求交还电控内环 |
 
-### 8.5 数据检查
+按键方向需要持续更新，150 ms 未续期时停止移动键盘目标。松开方向键后保持当前目标。`3 / 4` 无法驱动 roll，`l` 无法改变机械锁，现场预览模式下 `m` 不切换控制器。
 
-- 形状、有限值与关节限位；小 yaw 或 pitch 实际超出硬限位的分段已在采集时丢弃，不会出现在数据里；
-- 锁定角在 roll 限位内；
-- `initial_angle` 与 `q[:, 0]` 一致，`initial_velocity` 接近零；
-- 回读 `torque` 与写入 `tau` 的时间关系：用阶跃段检查两者的延迟，延迟固定时按延迟把回读移位后再比较；
-- 相邻数据帧的 `server_time` 间隔不超过自检上界，超出的分段作废；
-- 力矩不超过 `AXIS_TORQUE_LIMIT`；出现饱和时记录，采集脚本只做指令限幅，不因饱和中断；
-- `qdd` 由 `qdot` 差分得到，最大绝对值不超过 1000 rad/s²（[roll_locked_data_check.py:25](tests/roll_locked_data_check.py#L25) 的量级上限），超过时检查编码器噪声与时间戳；
-- roll 角读数波动接近编码器量化误差。
+### 2.3 大扰动下继续闭环
 
-### 8.6 数据归档
+`--no-exit-on-limit` 仅适用于 `--device --mode mpc`，默认关闭。**下列命令会接管实机。出现运动告警后，MPC 仍会主动施加力矩，可能快速反向回摆。** 确认全行程净空和现场急停可用，身体避开运动范围和夹点。
 
-- 辨识集与验证集分开保存。验证集至少 6 个分段，覆盖不同坡度与参考类型，不参与辨识。
-- 文件命名为 `data/roll_locked_data_<设备号>.npz` 与 `data/roll_locked_validation_<设备号>.npz`，不覆盖仿真数据。
-
-## 9 参数辨识
-
-- 命令：
-
+```bash
+python3 python/visualization/ui.py --device --mode mpc --no-exit-on-limit
 ```
+
+- 首条力矩发送成功后，四轴编码器或估计角速度、头部俯仰速率超过 `8 rad/s`，roll 原始角度与 `0.024 rad` 相差至少 `0.006 rad`，小 yaw 或 pitch 原始编码器超出第 5 节行程时，工作线程和发送前的 IPC 复核均只告警。预览模式下，头部俯仰姿态越过 `[-0.4956, 0.2680] rad`、与标定电机角偏差超过 `0.075 rad` 也只告警。`MPC ACTIVE` 表示继续闭环。`Limits seen` 累计本次会话的告警，终端逐类提示一次。若怀疑机械锁松动，立即按现场急停流程处置。
+- 启动检查仍有效。任一电机达到 `65 °C`，小 yaw 或 pitch 原始角度绝对值达到 `π rad`，roll 模式、指令或回读力矩异常，反馈无效、通信或控制超时、控制权冲突或写入被拒绝时，停止控制并按第 3 节处理交还。目标范围、力矩与变化率限制、行程制动保持有效。程序、协议或日志故障仍会报错退出。
+- 设备故障后，界面保持 `MPC STOPPED` 和 `READ ONLY`。`NOT ACQUIRED` 表示本次没有接管，`HANDOVER CONFIRMED` 表示已确认交还，**`HANDOVER UNCONFIRMED` 表示交还未确认，设备可能仍在执行上一条力矩指令，请立即核实电控状态**。`NO VALID FEEDBACK` 表示当前无有效读数，模型停留在原处。恢复反馈后只更新显示，不会自动接管。只读期间出现 roll 异常会显示 `ROLL WARNING`，终端分项记录测量值。按 `q` 或 `Esc` 退出，`--direct` 按指定帧数结束。交还未确认返回 `9`，其余设备异常返回 `7`。图形界面约每 20 ms 采样一次，头部俯仰角速度峰值可能低于实际峰值。
+
+## 3 停止与交还控制权
+
+**正常结束前先在闭环内返回接管附近的静止姿态。** 现场曾在原始 pitch 为 `+0.16785 rad` 时触发超时交还，电控自动回程的头部速率达到 `5.32 rad/s`。另一次手动测试在原始 pitch 为 `+0.269851 rad` 时交还，界面只读采样的头部俯仰速率绝对峰值达到 `9.875 rad/s`。保持全行程净空，尤其注意移动部件下方。位置较高或小 yaw 偏转较大时，即使交还前静止也可能发生快速回摆。紧急情况直接按现场急停流程处置。
+
+**禁止通过写入全轴纯力矩零指令停止控制。** 这样会使 pitch 失去电控内环支撑，可能下坠。松开按键、清除预览和界面复位均会继续闭环控制。
+
+1. 正常结束时通过界面退出。控制服务收到停止请求、检测到父进程退出或收到 `SIGINT`、`SIGTERM` 时进入停止流程。工作线程遇到保护错误也会退出控制循环。
+2. 工作线程调用 `tcrg_device_ipc_release()`。已写入且仍持有控制权时，客户端将小 yaw、pitch 切换到 `AXIS_MODE_TORQUE_PLUS_PID`，目标位置、目标速度和附加力矩归零。大 yaw 和 roll 保持纯力矩零输出。电控接管后的位置可能发生变化。
+3. 客户端等待服务端发布交还指令及更新的 MCU 反馈，并检查 roll 回读力矩。确认窗口为 50 ms。控制权已切换、通信中断或未确认时，界面会报告错误，服务进程可返回退出码 `9`。此时停止操作，按现场安全流程核实电控模式和机械状态，禁止继续发送指令或自动重试。
+
+   确认只覆盖服务端发布与 MCU 数据更新，不能据此认定设备已经停稳。进程突然消失时，串口服务自己的视觉指令超时为 1 s，在此之前可能继续使用先前的力矩。高位全行程失联保护需要电控端独立监测指令时效、维持重力支撑、限制回程速度和力矩变化率，始终保持 roll 零力矩。
+
+[Python 设备接口](<python/device_ipc.py>)的 `Device.release()` 保留读取能力，从未写入和已经交还的句柄不会发送交还指令。`Device.close()` 先请求交还，再销毁句柄。`Device.reset()` 仅复位姿态估计历史。[FieldGimbalEnv.reset()](<python/device_env.py>) 先交还已有控制权，再复位估计并读取实测状态。界面 `r` 使用独立的工作线程复位接口。
+
+控制服务退出码 `7` 表示工作线程报告错误，`9` 表示未能确认交还，`10` 表示日志写入失败。先核实交还和现场机械状态，再查看最后一次快照与终端错误。
+
+## 4 机械锁与标定坐标
+
+| 量 | 本车取值与用途 |
+| --- | --- |
+| roll 原始编码器角 | 默认模式和首次写入要求与 `0.024 rad` 的绝对偏差小于 `0.006 rad`。大扰动测试成功接管后，控制采样和发送前复核仍检查原始读数，超限只告警。 |
+| roll 等效锁定角 | `0.0092934 rad`。现场预览启动时开启[本车平地标定映射](<include/device_ipc/field_calibration.hpp>)，姿态估计和模型使用该值，roll 估计角速度为零。 |
+| `LOCK_ANGLE` | 仿真默认值为 `0.0 rad`。现场工作线程从已启用标定的初始观测取得等效锁定角。 |
+
+平地多姿态拟合给出 pitch 位置与速度的映射，并修正随关节位置变化的 IMU 横向投影偏差。两根 yaw 轴的相对倾斜通过关节位置映射补偿，共同倾斜由姿态估计器跟踪。控制状态的大 yaw、小 yaw 来自编码器，pitch 采用标定后的头部姿态。头部陀螺读数扣除底盘与两根 yaw 轴运动对俯仰速率的投影，再与 IMU 姿态差分融合。大 yaw 启动和复位时归一到 `(-π, π]`，随后按相邻帧连续展开。
+
+[设备接口](<include/device_ipc/device_ipc.h>)中的 `set_roll_lock` 与 `clear_roll_lock` 只改变姿态估计约束。写入时，[C 接口](<src/device_ipc/c_api.cpp>)和发包路径始终强制 roll 力矩指令为零。`tcrg_device_ipc_motor_feedback()` 返回最近一次更新对应的原始反馈，供机械保护使用。
+
+[底盘姿态估计](<include/device_ipc/chassis_pose.hpp>)的倾斜低通时间常数默认为 1.0 s，yaw 角 EKF 时间常数默认为 0.2 s。预览控制器根据相邻底盘 yaw 角和实际快照间隔计算角速度与角加速度，两次求导均采用 `BASE_MOTION_TIME_CONSTANT=0.2` 的低通滤波。底盘参考点线加速度当前置零。移动底盘的实机效果尚未验证。
+
+## 5 预览参数与保护
+
+[三轴控制器](<src/gimbal_control/preview_servo.cpp>)按 200 Hz 更新反馈和指令，`kTick=0.005 s`。`CONTROL_DT=0.01 s` 与 `HORIZON=20` 定义外部目标和预测位置的时间间隔与点数。实现将 20 个目标点插值为 40 个 5 ms 步长的目标，结合逆动力学、静态负载与摩擦补偿、位置和速度反馈、有界积分、行程制动及 pitch 电机端相对运动反馈计算力矩。
+
+| 关节 | 允许提交的目标角（rad） | 编码器行程保护（rad） | 力矩绝对值上限（N·m） | 参考速度上限（rad/s） | 参考加速度上限（rad/s²） |
+| --- | --- | --- | --- | --- | --- |
+| 大 yaw | `[-π, π]` | 连续旋转 | 6.561 | 2.3 | 10 |
+| 小 yaw | `[-0.9822, 0.9346]` | `[-1.0522, 1.0046]` | 2.000 | 2.0 | 14 |
+| pitch | `[-0.4256, 0.1530]` | `[-0.4956, 0.2680]` | 3.992 | 1.8 | 14 |
+
+[界面配置](<python/mpc/ui_mpc_config.py>)的 `TARGET_RATE=3.0 rad/s` 指键盘请求速率。按键目标受各轴速度与制动距离限制，避免长按后积累过多未完成的行程。控制器按大 yaw、小 yaw、pitch 的顺序限制力矩变化率为 `54、19、60 N·m/s`。小 yaw 和 pitch 的目标按原始编码器边界预留至少 `0.07 rad` 的静态余量。pitch 目标使用标定坐标，向上范围另行收紧。运动中的跟踪偏差和受扰回摆会消耗余量，保护仍独立检查原始编码器和头部姿态。
+
+pitch 参考速度跨过 ±0.045 rad/s 时记录换向。根据间隔平滑调整惯量前馈、摩擦补偿、位置反馈及电机和头部的速度阻尼。单次起动保留正常驱动，连续快速换向时降低激励。保持期间受到扰动时，参考接近静止且接近目标才增加速度阻尼。
+
+- 三轴目标和整形参考稳定至少 21 帧后，使用最近 100 ms 的头部和标定电机位置确认共同偏离。头部回摆接近目标时，按速度消减推动回摆的多余积分。电机也向目标回摆时，额外制动力矩最多 `0.16 N·m`。
+- pitch 固定且进入低速区后，相对位移和相对速度均显示余振时，额外相对速度反馈最多 `0.045 N·m`，仍受原有相对反馈限幅约束。两路平均位置都落在容差外且电机持续停滞时允许加快积分，发生滑动后按位移减小过量积分。上述补偿均避开行程制动和诊断力矩注入。
+
+工作线程与 IPC 在运行中检查控制权、拍摄通道、指令回显、反馈时效、行程、温度及角速度。默认情况下任一保护触发即停止控制，按第 3 节处理交还结果。启用 `--no-exit-on-limit` 时，第 2.3 节列出的运动超限在成功接管后改为告警。
+
+- roll 必须处于纯力矩模式，目标位置、目标速度、力矩指令和回读力矩均为零。原始编码器角度按第 4 节检查。
+- 四轴电机温度均须低于 65 °C。编码器角速度和受控轴估计角速度的绝对值上限为 8 rad/s。pitch 另检查头部陀螺角速度、姿态行程，以及头部姿态与标定后电机角的偏差，偏差上限为 `0.075 rad`。
+- 工作线程要求快照中的 `mcu_age` 和 `imu_age` 均不超过 12 ms，服务端快照距当前时刻不超过 15 ms。控制更新间隔超过 15 ms，或电机、IMU 时间戳倒退或间隔超过 15 ms 时触发保护。IPC 在写入前还会复核原始反馈的时效。
+
+## 6 提交目标与读取预测
+
+[独立 C++17 接口](<include/gimbal_control/mpc_controller.hpp>)在应用进程内运行控制线程。`start()` 会接管设备，始终采用第 2.3 节的运动告警行为。`set_targets()` 接收任意长度的三轴位置序列，每次从首点开始。`latest()` 同时返回原始反馈、解算使用的目标窗口、预测、频率和交还状态。`stop()` 等待交还，结果需按第 3 节核实。具体时序、安装与仿真示例见[使用说明](<examples/mpc_controller/README.md>)。
+
+[Python 传输接口](<python/visualization/cpp_mpc.py>)在已经运行的 `CppMpcService` 或 `CppMpcWorker` 实例上使用。创建这些实例会启动现场控制，禁止为了提交目标再创建第二个控制器。
+
+- `set_preview(points)` 接收形状为 `(20, 3)` 的有限实数数组。每一行是三个关节的绝对目标位置，单位为 rad，列顺序为大 yaw、小 yaw、pitch。第 1 行对应未来 10 ms，第 20 行对应未来 200 ms。输入越界、形状错误或包含非有限值时会拒绝提交。
+- `set_preview` 返回提交序号。每次提交替换完整窗口，起点取调用开始时的单调时钟，传输和等待反馈的时间计入窗口年龄。工作线程拒绝无效、超前、倒退或已满 200 ms 的新窗口。单次序列用完后保持末点。大 yaw 按相邻目标的等效角插值。
+- 非零方向输入清除预览并从当前整形参考接管，超过 150 ms 的按键不再推进目标。空方向输入保留活动预览。`clear_preview()` 清除预览并保持当前目标，`reset()` 按当前实测位形重新初始化。
+- `snapshot()` 的 `prediction_count` 在启动时可以为 0，完整预测为 20 行。`predicted_angle` 相对这次观测给出未来 10 至 200 ms 的角度，三列顺序与输入一致。核对同次快照的 `preview_sequence` 是否等于提交序号。序号为 0 表示未使用带序号的预览。新指令可能覆盖尚未执行的窗口。预测值不能用作传感器反馈。
+- 大 yaw 多圈连续旋转时，将每个目标归一到 `[-π, π]`，相邻点之间的转角必须小于 π。控制器按连续角度展开，跟踪误差需保留累计圈数。目标有界不能代替现场线缆、净空和急停检查。
+- 连续预览按窗口末端速度和曲率估计后续目标。pitch 快速周期换向且目标加速度明显超过参考上限时，利用已知目标的二阶差分估计周期与相位，只延拓窗口之外的目标。过去 120 ms 与已收到的未来目标存在相似历史片段时，再按头部实测运动的一致程度调整预测。小 yaw 连续运动的修正使用参考速度、偏差和积分，幅值上限为 7 mrad。
+- 双 yaw 固定且反馈无明显滑动时，小 yaw 预测在 40 ms 内过渡到最近 21 帧的实测均值。三轴固定、曾经发生较快运动、当前没有注入力矩时，pitch 预测按头部与电机的共同偏离估计快速回摆，电机停稳后估计约 9.1 Hz 的头部余振。这一项修正最多 15 mrad。预测使用当前已知信息，无法预知后续改写目标或突然施加的外力。
+- [C 接口](<include/gimbal_control/ui_mpc_worker.h>)的 `tcrg_ui_mpc_worker_set_preview(worker, points, 20)` 使用按行连续排列的 60 个 `double`。传入 `NULL, 0` 清除预览。需要关联序号与时标时使用 `tcrg_ui_mpc_worker_set_preview_at` 与 `tcrg_ui_mpc_worker_snapshot_id`，起始时标为 `CLOCK_MONOTONIC` 纳秒数。独立服务使用 `--ui-mpc-v8` 协议。Python 绑定、控制库和控制服务需要使用同一版本。`tcrg_ui_mpc_worker_stop()` 等待工作线程结束和日志写完，返回值 `2/3/4` 分别表示交还、日志、控制故障，随后调用 `tcrg_ui_mpc_worker_destroy()` 释放资源。
+
+## 7 现场日志与故障定位
+
+通过现场界面启动时，省略 `--log` 会在 `data` 目录生成带唯一纳秒时间戳的 `ui_mpc_trace_<时间戳>.csv`。明确指定路径时，目录必须已经存在，程序会覆盖同名文件。独立调用工作线程接口时，空日志路径会关闭记录。
+
+| CSV 字段 | 含义 |
+| --- | --- |
+| `time`、`measured_dt`、`server_time` | 经过时间、实际循环间隔与服务端时间戳，单位为秒 |
+| `angle*`、`velocity*`、`target*` | 控制状态和当期目标，关节编号 `0/1/2/3` 对应大 yaw、roll、小 yaw、pitch |
+| `reference*`、`encoder*`、`encoder_v*` | 三轴整形参考、原始编码器位置和速度，关节编号为 `0/2/3` |
+| `calibrated_pitch`、`calibrated_speed` | 按平地映射校正后的电机端 pitch 角度和角速度 |
+| `head_pitch`、`head_roll`、`head_pitch_rate` | 头部 IMU 的俯仰角、滚转角与俯仰角速度 |
+| `preview_sequence`、`preview_age_ms` | 该帧使用的预览序号和从提交起点起算的年龄。没有预览时分别为 0 与 −1 |
+| `rolling_cursor` | 滚动窗口年龄四舍五入到 5 ms 的步数，`-1` 表示未启用滚动外推。插值与预测使用未舍入的实际年龄 |
+| `wake_delay_ms` | 控制线程相对预定唤醒时刻的延迟，单位为毫秒 |
+| `base_yaw_rate`、`base_yaw_acceleration` | 姿态估计器给出的底盘偏航角速度与角加速度 |
+| `filtered_base_yaw_rate`、`filtered_base_yaw_acceleration` | 由连续角度估算、送入控制模型的底盘偏航角速度与角加速度 |
+| `torque*`、`readback*` | 本次力矩指令与发送前采样的回读力矩，`torque1` 与 `readback1` 均应为零 |
+| `pred_angle0_k`、`pred_angle2_k`、`pred_angle3_k` | 从本行状态预测未来 `10 × k` ms 的三轴位置，`k` 从 1 到 20 |
+| `command_ms`、`compute_ms` | 从循环开始到发送指令、到完成预测并准备记录的耗时，单位为毫秒 |
+| `mcu_age`、`imu_age` | 电控与 IMU 数据相对快照的年龄，单位为秒 |
+| `encoder1`、`encoder_v1` | 仅大扰动测试记录。控制采样时 roll 原始角度（rad）与原始角速度（rad/s） |
+| `write_encoder1`、`write_encoder_v1` | 仅大扰动测试记录。发送前复核使用的 roll 原始角度（rad）与原始角速度（rad/s） |
+| `limit_flags` | 仅启用 `--no-exit-on-limit` 时增加。记录当前控制帧的告警，`0` 表示本帧没有告警，多项同时发生时按位或合并 |
+
+[告警位定义](<include/gimbal_control/limit_flags.h>)中，`2` 为头部俯仰或投影后的陀螺速率超限，`4` 为关节估计超速，`8` 为头部俯仰姿态超限，`16` 为头部与标定电机角差超限，`64` 为独立 pitch 控制器检测到超速。两次采样的编码器告警分别记录。
+
+| 编码器告警 | 控制采样 | IPC 发送前复核 |
+| --- | --- | --- |
+| 大 yaw、小 yaw 或 pitch 超速 | `1` | `32` |
+| 小 yaw 越界 | `128` | `512` |
+| pitch 越界 | `256` | `1024` |
+| roll 偏离锁定角 | `2048` | `8192` |
+| roll 超速 | `4096` | `16384` |
+
+例如 `1280` 表示两次采样均发现原始 pitch 越界，`10240` 表示两次均发现 roll 原始角度偏离锁定角。快照的 `limit_flags` 按会话累计。计算回稳时间时使用 CSV 的逐帧记录。拒绝写入的控制帧和只读观测不计入控制 CSV。
+
+检查预测误差时，按实际时间戳将各预测点与后续状态匹配。两根 yaw 使用 `server_time - mcu_age`，pitch 使用 `server_time - imu_age`。这些时标对应上位机收到数据的时间。重复时标保留末帧，按时间插值，剔除缺少后续 200 ms 实测数据的窗口。反馈循环每 5 ms 调度一次，预测输出每 10 ms 一个点。`target*` 是预览采样时刻之后 5 ms 的目标，计算同一时刻的跟踪偏差时需要补偿时间差。分析 pitch 偏差时区分 `encoder3`、`calibrated_pitch`、`angle3` 和 `head_pitch`。出现保护错误时保留终端报错、轨迹文件和配置，先核实交还结果，再检查时间间隔、数据年龄、位置、角速度与力矩回读。
+
+## 8 仿真、数据采集与研究入口
+
+### 8.1 离线仿真
+
+不传 `--device` 时，[界面](<python/visualization/ui.py>)使用 [GimbalEnv](<python/gimbal_env.py>)。`--mode mpc` 在此路径使用 [Python 三自由度 MPC](<python/mpc/controller.py>)，按 10 ms 步长推进。`torque`、`pid`、`rl` 可用于仿真研究。以下命令在仓库根目录运行，分别打开仿真界面、生成仿真辨识集和独立验证集。输出文件应与已有记录分开保存。
+
+```bash
+python3 python/visualization/ui.py --mode mpc
+python3 python/acquisition/collect_roll_locked.py --seed 1 --output data/roll_locked_sim_fit.npz
+python3 python/acquisition/collect_roll_locked.py --seed 2 --output data/roll_locked_sim_validation.npz
+```
+
+[仿真采集](<python/acquisition/collect_roll_locked.py>)使用静态、阶跃和多正弦参考。四自由度动力学与锁定 roll 的三自由度计算均可通过[动力学 C 接口](<include/gimbal_dynamics/c_api.h>)调用。仿真使用的锁定角、底盘条件和控制周期应随结果归档。
+
+### 8.2 现场采集数据的来源
+
+[三轴 PID 采集](<python/acquisition/collect_roll_locked_real.py>)和 [PID 调参](<python/acquisition/tune_pid_real.py>)都会独立写入实机，不能与现场控制服务并行使用。它们属于专用研究工具，常规启动与验收无需运行。两个脚本从普通 `Device` 的首帧取得 roll 角作为姿态估计约束，未启用预览控制器的平地标定映射。解释历史数据时保留采集当时的锁定角和坐标定义。
+
+- PID 采集默认记录 24 个分段，每段 300 点，周期 10 ms，另有每段 300 点的保持阶段。保持与跟踪阶段检查小 yaw 和 pitch 的行程。实际越界或保持末位置超出目标安全区间时结束整个采集，交还控制权，不会自动重采。完整数据在最后一段结束并交还后保存。
+- PID 调参在保持和测试阶段检查限位。越界时交还控制权并中止，保存已采数据与失败阶段。记录了越界状态却未发送力矩的采样点以 `NaN` 标记力矩。
+- 两者使用 [现场 PID 参数](<python/params.py>)。普通 `Device` 的四分量指令顺序是大 yaw、roll、小 yaw、pitch，第二分量固定为零。现场预览控制器单独计算三轴力矩。
+
+### 8.3 离线辨识数据格式
+
+[数据读取函数](<python/identification/roll_locked_fit.py>)按每个分段固定底盘姿态回放。辨识数据与独立验证数据应分开保存。核对时间戳、采样间隔、单位、关节顺序、初值、限位和数据是否有限，保持与采集时一致的坐标定义。
+
+| 字段 | 含义 |
+| --- | --- |
+| `q`、`qdot`、`tau` | 形状均为 `(segments, points, 3)`，三列依次为大 yaw、小 yaw、pitch。`tau[k]` 为从采样点 `k` 到下一采样点的限幅后指令 |
+| `locked_angle`、`terrain`、`base_yaw` | 各分段使用的 roll 角、坡度和坡向、底盘 yaw 角 |
+| `initial_angle`、`initial_velocity` | 各段首个采样点的三轴位置和速度 |
+| `dt`、`points` | 采样间隔和分段点数 |
+| `mass`、`com`、`inertia`、`joint_offsets`、`damping`、`gravity` | 采集时使用的模型参数与重力常数 |
+| `torque_readback`、`server_time`、`mcu_age`、`imu_age` | 现场分段数据的附加诊断字段，回读力矩与写入指令应按各自时间对应关系分析 |
+
+## 9 离线参数辨识
+
+以下示例只使用第 8.1 节生成的仿真数据，输出路径与现场默认模型分开。
+
+```bash
 python3 python/identification/roll_locked_fit.py \
-  --data data/roll_locked_data_<设备号>.npz \
-  --output data/roll_locked_model_<设备号>.npz
+  --data data/roll_locked_sim_fit.npz \
+  --output data/roll_locked_sim_model.npz
 ```
 
-- 默认几何与参考模型取 [params.py](python/params.py)；新交付云台参数另存时用 `--geometry` 与 `--reference` 指定（含 `model` 字段的 npz 或 npy）。
-- 辨识方程：$\tau=Y^T\varphi$，$\varphi$ 为 44 个空间惯性基参数；对全部采样点堆叠后做最小二乘，再按 SVD 截断得到可辨识子空间，不可辨识方向由参考模型固定，最后投影到伪惯量锥。回归方程右端的力矩按相邻采样点平均，与 `qdot` 的中心差分格式对应。
-- 检查项：
-  - 可辨识维数：仿真数据上把锁定角固定为单一值后重算回归矩阵，得到 16 到 20（在 44 个空间惯性基参数中）；固定为 3 个不同值时是 24。现场设备的实际维数由 SVD 输出决定。
-  - 每关节回归 RMS 残差：仿真数据为大 yaw 7.0e-4、小 yaw 1.9e-4、pitch 1.6e-4 N·m。现场设备残差高于这个量级时，按残差与速度、位置的相关性判断摩擦、几何或零位问题。
-  - 物理修复偏差与最小伪惯量特征值：修复偏差小于 2e-2，最小特征值为 1e-5；修复偏差大说明数据与几何不匹配。
-  - 分时间步开环位置 RMSE：5 到 25 个时间步用于控制预测，100 个时间步用于观察趋势。
-- 限制：
-  - 安装偏置不参与辨识，取几何模型；参考模型的安装偏置不影响结果。
-  - 单一锁定角得到的模型只在该角度有效，控制器只在该角度运行；现场设备交付状态只有一个锁定角时，这是可辨识性的上限，不需要追求 44 个参数全部可辨识。
-- 结果文件包含 `model`（56 个原始参数）、`spatial`（44 个参数）、`basis`、`rank`、`singular_values`、`residual`、物理修复诊断与开环指标。
+[辨识脚本](<python/identification/roll_locked_fit.py>)默认使用 [CAD 先验](<python/params.py>)。`--geometry` 指定关节安装偏置来源，`--reference` 提供不可辨识方向的参考模型。安装偏置表示平移量，不能用于补偿关节角零位。
 
-## 10 模型校验
+脚本从角速度差分求角加速度，内部采样点使用相邻两拍的平均力矩，构造 44 维空间参数回归。奇异值分解确定可辨识子空间，随后对伪惯量进行物理可行性修复。结果保存 56 维 `model`、`spatial`、`basis`、`rank`、`singular_values`、`residual_per_joint`、`residual_rms`、`repair_deviation`、`min_eigenvalue` 和开环回放指标。单一锁定角的数据只能约束相应位形下可辨识的参数组合。
 
-### 10.1 验证集开环
+## 10 独立验证集回放
 
-用辨识模型在验证集上回放（在仓库根目录运行）：
+在仓库根目录用第 8.1 节的独立仿真数据回放第 9 节的模型。
 
 ```python
 import sys
 from pathlib import Path
-
-import numpy as np
 
 sys.path.insert(0, "python")
 sys.path.insert(0, "python/identification")
@@ -208,98 +222,28 @@ sys.path.insert(0, "python/identification")
 import gimbal_dynamics as gd
 import roll_locked_fit as rlf
 
-raw = np.load("data/roll_locked_model_<设备号>.npz")["model"]
-data = rlf.load_dataset(Path("data/roll_locked_validation_<设备号>.npz"))
+raw = rlf.load_raw_model(Path("data/roll_locked_sim_model.npz"))
+data = rlf.load_dataset(Path("data/roll_locked_sim_validation.npz"))
 with gd.Context(1) as context:
     metrics = rlf.validate_open_loop(data, raw, context)
 for horizon in rlf.HORIZONS:
     print(horizon, metrics["horizon_rmse"][horizon], metrics["horizon_max"][horizon])
 ```
 
-- 验收门槛沿用 [roll_locked_identification_check.py:45](tests/roll_locked_identification_check.py#L45)：5 个时间步 1e-4 rad、10 个时间步 3e-4、25 个时间步 1e-3、50 个时间步 2e-3、100 个时间步 5e-3。现场设备超过门槛时按第 13 节排查，不通过放宽门槛处理。
+`HORIZONS` 取 5、10、25、50、100。回放程序统计各段从首点开始、截至指定点数的角度 RMSE 与最大误差。对比参考模型、辨识模型与独立验证集时，核对采样间隔、几何参数、锁定角和初始状态。仿真校验只评价对应的模型与数据。
 
-### 10.2 参考模型一致性
+## 11 模型来源与控制器选择
 
-- 用两个不同的参考模型各辨识一次：一个取 CAD 先验，另一个把质量与惯量缩放 5%（[roll_locked_identification_check.py:130](tests/roll_locked_identification_check.py#L130) 的 `check_reference` 做法）。比较两次结果在验证集上的开环误差；差异明显说明可辨识子空间不足，需要提高激励强度或增加可用的锁定角。
+- [模型加载函数](<python/visualization/ui.py>)从[简化仿真模型的近似参数](<data/roll_locked_model_real.npz>)读取长度为 56 的 `model`。其中依次包含 4 个质量、12 个质心分量、24 个惯量分量、12 个安装偏置分量和 4 个阻尼系数。`INERTIA_SOURCE="cad"` 时用 [CAD 参数](<python/params.py>)替换 24 个惯量分量。离线对照可通过 `--mpc-model` 与 `--mpc-inertia` 指定模型和惯量来源。
+- [现场预览控制器](<src/gimbal_control/preview_servo.cpp>)使用锁定 roll 的逆动力学计算前馈，使用前向动力学预测三轴位置。速度、加速度、力矩变化率、积分限幅、摩擦和负载参数在该实现中定义。目标范围、力矩上限与预览点数由[界面配置](<python/mpc/ui_mpc_config.py>)传入。
+- [三自由度 MPC 求解器](<include/gimbal_dynamics/c_api.h>)与 [pitch 独立控制器](<src/gimbal_control/pitch_controller.cpp>)保留用于研究。C++ 工作线程在 `PREVIEW_CONTROL=False` 时使用 MPC 分支，`PITCH_DEDICATED=True` 时由独立控制器计算 pitch 力矩。MPC 权重、迭代上限、扰动观测器、`NOTCH_*` 和 `DELAY_COMPENSATION_STEPS` 仅在相应的 MPC 实现中生效。默认现场三轴预览直接执行 `PreviewServo`。
+- 更换相机、配重、线束、机械锁、编码器、IMU 或驱动器时，重新核实原始反馈范围、几何参数、标定映射和模型适用性。保存对应的模型、参数、验证数据与日志，避免将不同装配或坐标定义的数据混合使用。
 
-### 10.3 闭环验证
+## 12 现场部署记录
 
-- 用辨识模型做前馈与逆动力学，跟踪幅值不超过限位一半的目标，检查跟踪误差、力矩饱和与振荡。
-- 用仿真环境复现同一目标与同一模型，两侧误差应在同一量级。
-
-## 11 控制器接入
-
-- 模型构造：从 `data/roll_locked_model_<设备号>.npz` 的 `model` 字段取 56 个参数（在仓库根目录运行）：
-
-```python
-import numpy as np
-
-import gimbal_dynamics as gd
-import params
-
-raw = np.load("data/roll_locked_model_<设备号>.npz")["model"]
-model = gd.make_model(raw[0:4], raw[4:16].reshape(4, 3), raw[16:40].reshape(4, 6),
-                      raw[40:52].reshape(4, 3), raw[52:56], params.GRAVITY)
-```
-
-- [params.py](python/params.py) 保留 CAD 先验，作为参考模型与几何来源；辨识模型单独加载。
-- 三自由度接口：`roll_locked_forward_step`、`roll_locked_inverse_dynamics`、`roll_locked_control_gradient`；状态与力矩按大 yaw、小 yaw、pitch 排列；锁定角每个控制周期传入 $\theta_r$；roll 力矩恒为 0。大 yaw 为连续旋转关节，worker 与 Python 控制器在送入 MPC 前把大 yaw 角归一到 [-π, π)，目标初始化使用同一等价角，避免编码器转角在 ±2π 外时目标被钳位到 +π 导致启动大幅转动。
-- 三自由度 MPC：`tcrg_roll_locked_mpc_create` 按给定锁定角合并原始四自由度模型，支持代价权重、软限位、力矩上限、热启动、复位、常数输入扰动（`tcrg_roll_locked_mpc_solve_offset`，决策变量为施加力矩，预测使用 u+d）与冷启动初始力矩（`tcrg_roll_locked_mpc_set_previous_torque`）；`tcrg_roll_locked_mpc_solution` 读取解序列用于预测记录。界面 `--mode mpc` 的 C++ worker 使用首帧实测 roll 角作为锁定角并开启 IPC roll 固定；`LOCK_ANGLE` 供 Python 仿真控制器使用。`tcrg_mpc_*` 仍按四自由度模型预测，仅用于四自由度控制或对照实验。
-- 界面默认 MPC 的全部参数集中在 [python/mpc/ui_mpc_config.py](python/mpc/ui_mpc_config.py)：模型路径、惯量来源、锁定角、目标速度、控制步长、预测步数、迭代上限、收敛阈值、力矩上限、代价权重、目标限幅、软限位边距、扰动观测器（时间常数、泄漏时间常数、各轴限幅与每拍变化率限幅）、底盘 yaw 角速度与角加速度滤波时间常数与角速度保护阈值。控制器、目标生成与模型加载都只从该文件读取这些值。
-- 界面 MPC 默认使用辨识的质量、质心、安装偏置与阻尼，惯量取 CAD 先验；现场设备大角度释放试验表明辨识得到的 roll、小 yaw、pitch 惯量远大于 CAD，直接用于闭环预测会使 pitch 进入极限环。`--mpc-inertia identified` 可切回纯辨识惯量用于对照。
-- 三自由度 MPC 使用单一权重组：`ANGLE_WEIGHTS=(12.0,9.0,22.0)`、`VELOCITY_WEIGHTS=(0.08,0.08,0.17)`、`TORQUE_WEIGHTS=(0.02,0.02,0.01)`、`TORQUE_RATE_WEIGHTS=(0.3,1.0,1.2)`，`DISTURBANCE_TIME_CONSTANT=0.12`；`PITCH_DEDICATED=True` 时该 3DOF MPC 只优化 yaw 两轴：pitch 权重为 0、pitch 力矩上限 1e-6，pitch 控制器输出加 3D pitch 扰动作为已知 offset，求解器的 pitch 力矩被覆盖；yaw 两轴仍使用该求解器、权重与目标常值预测。`u_mpc_pitch` 的覆盖与总能力见“Pitch 轴独立预览控制器”。
-- 结构模态陷波：实测 pitch 约 5.5 Hz、小 yaw/大 yaw 约 10.7 Hz 存在轻阻尼模态。当前生产对 yaw 两轴在 MPC 输出后串联 5.5 Hz 与 10.7 Hz 二阶陷波（Q=8、-15 dB）再限幅；pitch 输出跳过全局陷波，由独立 pitch 控制器的模态状态反馈、重力/库仑前馈、预览 LQR 与自身 KF 抑制，内部 notch 关闭。Pitch 目标参考采用 `a_max=15 rad/s²`、`v_max=2.0 rad/s` 的整形，预览方向跟随整形参考速度；用户快速来回切换的 trace1745 34～46.5 s 回放中 3–8 Hz 速度 RMS 由 0.574 降到 0.174 rad/s、maxV 6.76→2.33 rad/s，逐拍无 7～8 Hz 极限环与力矩饱和。Yaw 目标切换由 yaw-only 求解器避免 pitch 计划耦合。测量值保持原始，测量陷波关闭。pitch 全局陷波在 4.8 Hz 强推压下会失稳，因此不用于 pitch。复现与边界见 `research/pitch/bench/REPORT.md`、`research/pitch/switch/REPORT.md`、`research/pitch/yaw/REPORT.md`。
-- Smith 延迟补偿：现场设备 MCU 回读滞后指令一拍；`DELAY_COMPENSATION_STEPS=1` 时，worker 保存最近 8 拍最终指令，用最近 D 拍指令加 `d_hat` 从当前测量状态前向预测 D 拍，作为 MPC 初始状态，再输出求解器第一拍指令。观测器、目标预测、热启动与权重保持不变；复位清空指令队列。两拍延迟时按实测延迟改 D，失配 ±1 拍仍稳定但会损失响应速度。
-- 去除固定 pitch 力矩偏置、积分项与高低目标权重切换。稳态误差由模型内的常数输入扰动状态 d 补偿：观测器用上一拍实际写入的施加力矩与上一状态做一步前向，比较当前速度得到残差，经逆动力学映射为力矩残差后按 `DISTURBANCE_TIME_CONSTANT=0.12 s` 一阶滤波并限幅；求解器在预测与代价中使用有效力矩 u+d，输出仍为施加力矩 u 并受 `TORQUE_LIMIT` 限幅。上一拍写入指令避开 MCU 回读的额外帧延迟。
-- 观测器带泄漏时间常数 `DISTURBANCE_LEAK_TIME_CONSTANT=3.0 s`：静摩擦下常值扰动在静止时不可观，泄漏把扰动估计缓慢拉向 0，避免其累积到静摩擦边界后产生缓慢粘滑极限环。实测 12 s 保持段 pitch 稳态误差约 0.4 mrad、大 yaw 约 1.9 mrad、小 yaw 约 0.5 mrad。
-- 底盘 yaw 角速度与角加速度先经 `BASE_MOTION_TIME_CONSTANT=0.2 s` 一阶低通再进入模型；原始角加速度由差分得到，噪声可达数十 rad/s²，直接进入模型会使 warm-start L-BFGS 落入高 loss 解。预测与观测统一使用滤波后的值。
-- 启动与复位后用当前位形的模型静态重力矩调用 `tcrg_roll_locked_mpc_set_previous_torque`，作为首拍力矩变化率参考，避免力矩从零缓慢爬升造成姿态跌落。
-- 界面目标限幅为 [ui_mpc_config.py](python/mpc/ui_mpc_config.py) 中的 `TARGET_BOUNDS`，软限位下界取目标下界减 `LIMIT_MARGIN`、上界取目标上界加 `LIMIT_MARGIN`。
-- 状态输入取 `observation.angle`、`velocity`、`slope_angle`、`slope_direction`、`base_yaw`、`base_yaw_rate`、`base_yaw_acceleration`；底盘 yaw 角速度与角加速度使用滤波后的值。`base_acceleration` 目前由 [device_ipc.h:27](include/device_ipc/device_ipc.h#L27) 置零，底盘线加速度可用之前不进入模型。
-- 控制周期 10 ms，`REFINEMENT=1`，`HORIZON=20`，`MAX_ITER=12`。现场设备 worker 按绝对时刻定时，无 GUI 与 GUI 服务测试的控制周期均值均为 10.0 ms，90% 分位 10.0 ms，求解约 4.6 ms。
-- 本拍摄车的 roll 锁定是交付状态，控制器不输出 roll 力矩；worker 在创建时用首帧实测 roll 角调用 `tcrg_device_ipc_set_roll_lock` 开启 IPC roll 固定，`set_roll_lock` 开启的 IPC 屏蔽在写入前把 roll 分量置零。实测 roll 约 0.024 rad。
-- 现场设备脉冲模态采集显示小 yaw 约 9.6-11 Hz、pitch 约 5.3-6.6 Hz 的轻阻尼结构模态，pitch 脉冲会激起明显的小 yaw 振荡。两频点复留数接近秩 2，观测角含 PoseTracker 一致性吸收，三自由度预测器没有加入模态状态；最终生产把 pitch 轴拆为独立预览控制器：现场设备辨识 pitch 模型（J=0.01978、f≈5.8 Hz、ζ≈0.035、D=0.14、库仑 0.12、静摩擦 0.20，2 模态辨识保留小 yaw 10.4 Hz），控制器采用单 pitch 模态 KF、preview LQR、重力/库仑前馈、模态反馈与加速度受限目标参考（`PITCH_DEDICATED=True`，参数冻结在 `include/gimbal_control/pitch_params.hpp`），yaw 两轴由 yaw-only 3DOF MPC 控制，Yaw 权重 (12,9,22)/速率权重 (0.3,1.0,1.2)、Smith 延迟补偿；实际 pitch 指令回写 3DOF 观测器/Smith。现场设备目标切换大 yaw 0.45～0.56 s、小 yaw 0.79～0.82 s，小 yaw 保持无 1 Hz 振荡；pitch 快速目标切换回放逐拍平滑，3–8 Hz 速度 RMS 0.574→0.174 rad/s、maxV 6.76→2.33 rad/s。模态建模与现场设备边界见 [HANDOVER.md](HANDOVER.md) 的“Pitch 轴独立预览控制器”一节以及 `research/pitch/model/REPORT.md`、`research/pitch/control/REPORT.md`、`research/pitch/bench/REPORT.md`、`research/pitch/yaw/REPORT.md`、`research/pitch/switch/REPORT.md`。
-
-## 12 现场设备验收
-
-- 静态：roll 锁定后三个关节在若干姿态下保持，位置漂移与力矩在预期范围。
-- 跟踪：阶跃与多正弦目标，幅值覆盖常用工作范围，检查超调、稳态误差与力矩饱和。
-- 扰动：手动对头部施加小扰动，控制器能够回稳且不进入持续振荡；高位目标下重复推压后检查 pitch 5-6.5 Hz、小 yaw/大 yaw 9.5-12.5 Hz 带内幅值不持续增长，pitch 速度留出保护余量。Pitch 独立控制器现场设备安全包络：小 yaw 接近 0 时重复/交替脉冲 `≤2.2 N·m、0.2 s`，单脉冲 `≤2.5 N·m`，低位 5 Hz 推压 `≤2.5 N·m`；2.5 N·m 交替三脉冲会触发 8 rad/s 保护。小 yaw 偏离 0 约 0.55 rad 时 2.0 N·m 三脉冲最大 pitch 速度 7.64 rad/s，该姿态脉冲建议 ≤1.5 N·m 或先回中；旧 3DOF 同条件触发保护。小 yaw 外部 5 Hz 2.0 N·m 持续推压在 bench 触发保护，建议 ≤1.5 N·m；手动物理推压保持在该范围。**未解决边界（2026-12-16）**：pitch 目标 -0.4256 且 small yaw 约 -0.5 时，强力/持续手动推压或 5 Hz 2.5 N·m 推压会激起 8.24 Hz 大振幅振荡（pitch q ±0.13、v 达 7 rad/s、力矩饱和），full3DOF 同位形推压直接触发保护；该位形避免强力推压。详见 HANDOVER.md。
-- 延迟与结构模态：确认现场设备力矩延迟拍数并设置 `DELAY_COMPENSATION_STEPS`；对比 `real_clean_test.py --mode flex_sequence` 的 1.5 N·m 与 2.0 N·m 结果，记录最大速度、末段误差、保护与持续振荡。
-- 限位：目标接近软限位时提前减速，不触发机械限位。
-- 长时运行：连续运行 10 min，检查温度、通信超时与参数漂移。
-- 记录验收数据与模型文件，作为该拍摄车的基线。
-
-## 13 故障排查
-
-- roll 角读数与机械锁定角不符：$\theta_r$ 读取错误（用了滤波后的角度，或没有在 `reset()` 之后读第一帧），或者没有调用 `set_roll_lock`。
-- 回归残差大且与速度换向相关：库仑摩擦未建模；与位置相关：重力项、零位或几何；与力矩阶跃相关：力矩通道延迟或时间戳错位。
-- 可辨识维数低：锁定角只有单一值；各关节速度与加速度范围不足；数据时间间隔不稳；部分分段超限被截断。
-- 开环短时间步误差大：单位、符号、零位错误；`tau` 与状态的时间对应错误；初始状态与数据首点不一致；锁定角或地形填错。
-- 物理修复偏差大：安装偏置与装配不符；数据中的地形或底盘 yaw 与状态不自洽。
-- 闭环振荡：模型耦合项错误；姿态滤波延迟大；控制周期超时。高位目标扰动后持续振荡且集中在 5.5-6.6 Hz 或 10-11 Hz 时，检查陷波开关/频点/Q/深度、力矩延迟拍数与 Smith 补偿步数、大 yaw 归一化以及当前现场设备权重；不要用提高角度权重处理结构模态。
-- 更换参考模型后结果明显变化：可辨识子空间不足，提高激励强度或增加可用的锁定角。
-
-## 14 重新辨识的触发条件
-
-- 机械改动：配重、相机、线束走向、关节安装偏置。
-- 电气改动：电机、驱动器、编码器、IMU 更换或安装位置变化。
-- 锁定角改变，或控制频率、姿态滤波时间常数改变。
-- 验证集开环误差超过第 10 节门槛。
-
-## 15 现场部署检查清单
-
-- [ ] 四轴纯力矩接管，零力矩与力矩回读检查通过，roll 力矩全程写 0
-- [ ] 通信自检 1000 个数据帧无超时，急停与失能确认
-- [ ] `reset()` 第一帧读取 $\theta_r$，`set_roll_lock(θ_r)` 后 roll 角恒定，roll 力矩写入被屏蔽
-- [ ] 三个受控关节的零位、方向与限位检查完成
-- [ ] CAD 参数更新，物理可行性检查通过
-- [ ] `./build_with_params.sh` 与 12 个离线校验通过
-- [ ] 静态力矩检查、重力项检查与摩擦量级记录完成
-- [ ] 姿态滤波时间常数整定完成
-- [ ] 辨识集 24 个分段、按交付状态的锁定角采集，数据检查通过
-- [ ] 验证集至少 6 个分段，分时间步开环门槛通过
-- [ ] 参考模型一致性检查通过
-- [ ] 控制器加载三自由度模型，逐轴限幅与软限位确认，roll 力矩为 0
-- [ ] 结构模态陷波频点/Q/深度与 `DELAY_COMPENSATION_STEPS` 已按现场设备确认，高位目标交替脉冲与目标循环通过
-- [ ] 现场设备验收项目全部通过，数据与配置归档
+- [ ] 机械锁与设备标定匹配，现场急停路径可用，运动范围内无人或障碍物。
+- [ ] 控制服务、绑定、模型和配置版本一致，确认只存在一个写入方，拍摄通道空闲。
+- [ ] 原始 roll 读数符合机械保护范围，标定观测采用等效锁定角，roll 始终为纯力矩模式且指令和回读均为零。
+- [ ] 记录实际更新间隔、数据年龄、三轴行程、角速度、指令与回读力矩，以及发生的保护事件。
+- [ ] 退出后确认小 yaw、pitch 已交还电控内环，大 yaw 与 roll 为纯力矩零输出。交还结果不明时停止操作并核实设备状态。
+- [ ] 保存本次 CSV、控制服务退出状态、标定参数与模型版本。离线仿真结果和现场记录分别归档。

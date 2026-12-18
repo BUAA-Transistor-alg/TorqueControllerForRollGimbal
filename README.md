@@ -1,62 +1,85 @@
 # 车载鸟类摄影跟踪云台
 
-本项目是车载平台上的鸟类摄影跟踪云台控制工程，用途是在拍摄车运动与路面起伏条件下稳定并跟踪拍摄鸟类。云台为四自由度串联结构，关节顺序为大 yaw、roll、小 yaw、pitch。工程包含四自由度与 roll 锁定三自由度动力学模型、MPC 跟踪控制、pitch 独立预览控制器、仿真环境、现场设备 IPC 接口、相机平台串口通信库，以及数据采集、参数辨识与可视化工具。
+车载云台的关节顺序为大 yaw、roll、小 yaw、pitch。本车的 **roll 已机械锁定**。现场设备保留四轴观测，只控制大 yaw、小 yaw 和 pitch。IPC 在所有写入路径上都将 roll 设为纯力矩模式，指令恒为 0 N·m。机械锁承受负载，姿态估计设置无法解除这项保护。
 
-## 主要目录
+## 构建与离线检查
 
-- `include/gimbal_dynamics`、`src/gimbal_dynamics`：四自由度串链动力学、roll 锁定三自由度模型、MPC 求解器、C 接口与 Python 绑定依赖的共享库。
-- `include/gimbal_control`、`src/gimbal_control`：界面 MPC worker、pitch 独立预览控制器与 worker 服务进程。
-- `include/device_ipc`、`src/device_ipc`：现场设备 IPC 桥接，读取现场设备快照并写入四轴纯力矩，包含底盘姿态滤波与 roll 力矩屏蔽。
-- `vendor/BirdCamLink`：相机平台通信库，包含 MCU / IMU 串口协议、共享内存 IPC 服务端与客户端、pitch 标定工具与 `auto_launch` 自启动看门狗。
-- `python`：仿真环境 `GimbalEnv`、现场设备环境 `FieldGimbalEnv`、IPC 绑定、MPC 配置与控制器、数据采集、参数辨识、强化学习策略与物理仿真可视化界面。
-- `data/roll_locked_model_real.npz`：最后一版三自由度 MPC 使用的 56 维辨识模型参数，包含质量、质心、安装偏置、阻尼与辨识惯量；默认 MPC 惯量取 CAD 先验。
-- `tests`：C、C++ 与 Python 校验程序。
-
-## 构建
-
-需要 CMake 3.16 或更高版本、支持 C++17 的编译器与 Python 3。
+在仓库根目录使用 CMake 3.16 或更高版本、C++17 编译器和 Python 3。Python 绑定需要 NumPy，界面需要 PyBullet，策略模式另外需要 PyTorch 和策略检查点。现场控制服务使用 Linux 共享内存和进程信号。
 
 ```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
-```
-
-构建默认包含 `GIMBAL_DYNAMICS_BUILD_DEVICE_IPC` 与 `GIMBAL_DYNAMICS_BUILD_TESTS`，现场设备目标 `device_ipc_c`、`gimbal_control`、`gimbal_control_service` 与 `vendor/BirdCamLink/ipc_client` 一并生成。Python 脚本直接从 `python` 目录导入，依赖 numpy；可视化界面依赖第三方物理仿真库，策略模式需要 torch。
-
-## 测试
-
-C 与 C++ 校验由 CTest 运行：
-
-```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
 ctest --test-dir build --output-on-failure
-```
-
-Python 校验程序位于 `tests` 目录，每个文件可以独立运行。运行前先完成上一节的构建；MPC 模型参数已随仓库提供在 `data/roll_locked_model_real.npz`，其余 `data/` 运行产物不纳入版本库。例如：
-
-```bash
-python3 tests/device_ipc_python_check.py
+python3 tests/ui_mpc_preview_transport_check.py
+python3 tests/ui_mpc_limit_check.py
 python3 tests/roll_locked_python_check.py
 ```
 
-## 现场设备运行
+[构建配置](<CMakeLists.txt>) 默认启用 `GIMBAL_DYNAMICS_BUILD_DEVICE_IPC` 与 `GIMBAL_DYNAMICS_BUILD_TESTS`。现场入口需要同一版本的 Python 绑定、`gimbal_dynamics_c`、`device_ipc_c`、`gimbal_control` 和 `gimbal_control_service`。构建时使用仓库内的 BirdCamLink `ipc_client`，串口通信服务端单独部署。离线检查无需连接云台。
 
-现场设备通过 `vendor/BirdCamLink` 的串口通信服务端 `bcl_serial_comm_server` 交换数据，共享内存默认为 `/bcl_serial_comm`；`vendor/BirdCamLink/auto_launch` 提供 `bcl_serial_comm.service` 的安装与看门狗管理。运行下列程序前确认 `bcl_serial_comm_server` 已经启动。
+## C++17 独立控制接口
 
-只读查看现场设备状态：
+[接口 `MpcController`](<include/gimbal_control/mpc_controller.hpp>) 直接在调用进程中启动 200 Hz 控制线程。`set_targets()` 接收任意长度的三轴位置序列，新序列在下一次取目标时从首点开始，较短的轴和序列尾部保持末点。`latest()` 返回完整的串口服务快照 `feedback->all_info`、原有 MCU 与 IMU 字段、同一帧的三轴目标与预测、实测频率和交还状态。详细时序和异常处理见[接口说明](<examples/mpc_controller/README.md>)。
+
+完成上面的构建后，可以安装到独立目录并运行[三轴动力学示例](<examples/mpc_controller/main.cpp>)。以下命令只运行离线仿真。
 
 ```bash
-python3 python/read_device_state.py
+cmake --install build --prefix "$PWD/build/gimbal-control"
+cmake -S build/gimbal-control/example -B build/mpc-example -DCMAKE_PREFIX_PATH="$PWD/build/gimbal-control"
+cmake --build build/mpc-example --parallel 4
+build/mpc-example/mpc_example
 ```
 
-该程序只读取共享内存快照并打印四轴角度、角速度、回读力矩与底盘姿态数据，不写入力矩。可以加 `--period` 与 `--samples` 控制打印间隔与采样次数，例如：
+**`start()` 会尝试接管实机并启用大扰动测试行为。** `start_simulation()` 仅运行离线仿真。实机接管和 `stop()` 交还前，务必阅读[现场部署与保护条件](<ROLL_LOCKED_BRINGUP.md#L44-L70>)。roll 已机械锁定，始终为纯力矩零输出。
+
+[三轴联动示例](<examples/mpc_controller/rotation.cpp>)通过 `MpcController` 直接控制实机，使用[连续角轨迹](<examples/mpc_controller/rotation.hpp>)计算每个目标点。`build/mpc_rotation --simulate` 可离线验证同一段运动。
+
+**以下命令会接管实机。** 确认机械锁、线缆余量、运动净空和急停值守，关闭其他写入方。大 yaw 以 1 rad/s 持续正转 10 s 后反向回程，小 yaw 目标为 `std::remainder(-x, 1.2)`，`x` 为大 yaw 累计目标角。pitch 以 0.5 Hz 做正弦运动。按 `Ctrl+C` 请求提前回程。
+
+```bash
+build/mpc_rotation --device --seconds 10 --pitch-hz 0.5 --pitch-amplitude 0.20
+```
+
+仅在线缆允许无限同向旋转时使用 `--continuous`。停稳判据、目标跳变和连续模式的回程方式见[联动示例说明](<examples/mpc_controller/README.md#L20-L46>)。
+
+## 现场设备
+
+先核对[现场部署与保护条件](<ROLL_LOCKED_BRINGUP.md>)。确认机械锁可靠、设备与本车标定匹配、运动范围内无人或障碍物，且 `bcl_serial_comm_server` 正在发布 `/bcl_serial_comm`。读取允许并发，控制只允许一个写入方。
+
+### 只读查看
+
+[状态查看程序](<python/read_device_state.py>) 通过 `Device.update()` 读取四轴关节状态、力矩回读、底盘姿态、时间戳和数据年龄。它访问现场设备，但不接管控制权。省略 `--samples` 时持续打印至 `Ctrl+C`。
 
 ```bash
 python3 python/read_device_state.py --period 0.05 --samples 1
 ```
 
-连接现场设备运行 MPC 跟踪界面并保存逐拍轨迹：
+### 启动三轴位置预览控制
+
+**下列命令会接管实机。** 确认电控允许上位机控制、小 yaw 和 pitch 处于电控保持模式、拍摄通道空闲，且没有其他控制程序写入。完整保留 `--device --mode mpc` 两个参数，单独指定 `--device` 会进入直接力矩模式。
 
 ```bash
-python3 python/visualization/ui.py --device --mode mpc --log data/ui_mpc_trace.csv
+python3 python/visualization/ui.py --device --mode mpc
 ```
 
-`--device` 连接现场设备，`--mode mpc` 使用 roll 锁定三自由度 MPC 与独立 pitch 预览控制器，`--log` 指定逐拍轨迹的输出路径。仿真运行去掉 `--device` 即可，例如 `python3 python/visualization/ui.py --mode mpc`。
+[界面](<python/visualization/ui.py>) 自动启动独立的 [C++ 控制服务](<src/gimbal_control/ui_mpc_service.cpp>)。[默认配置](<python/mpc/ui_mpc_config.py>) 为 `PREVIEW_CONTROL=True`，工作线程按 200 Hz（5 ms）更新反馈和力矩。启动时以当前位置为目标，并应用目标限幅。默认启用本车平地标定映射，roll 原始编码器读数约 0.024 rad，模型和控制观测采用等效锁定角 0.0092934 rad。
+
+- `1/2`、`5/6`、`7/8` 分别增减大 yaw、小 yaw、pitch 的目标角。`r` 清除预览并以当前位形重新初始化控制器。
+- [位置预览接口](<python/visualization/cpp_mpc.py>) 的 `set_preview(points)` 接受形状为 `(20, 3)` 的关节位置数组，单位为 rad。三列依次对应大 yaw、小 yaw、pitch，行间隔为 10 ms，覆盖提交时刻之后 10 至 200 ms。单次预览结束后保持末点。读取同一次 `snapshot()` 的 `preview_sequence`、`prediction_count` 和 `predicted_angle`，核对序号与提交返回值，确认预测对应的目标窗口。
+- [大扰动测试](<ROLL_LOCKED_BRINGUP.md#L44-L54>)可启用 `--no-exit-on-limit`。首条力矩发送成功后，roll 原始角度偏离锁定值、四轴超速、小 yaw 和 pitch 行程越界、头部俯仰姿态及角差超限均只告警，MPC 继续施加受限力矩。roll 始终为纯力矩零指令。过温、圈数异常、通信故障或控制权变化等导致控制停止时，界面标明接管或交还结果，并继续只读观测。反馈恢复后不会自动接管。
+- 界面默认按纳秒时间戳生成唯一日志名 `data/ui_mpc_trace_<时间戳>.csv`。指定 `--log` 时请使用已有目录下的新路径，同名文件会被覆盖。
+- **正常停止前在闭环内回到接管附近并确认静止，再按 `q` 或 `Esc` 退出。** 小 yaw 和 pitch 交还电控后的目标为零，高位交还后采样到的头部俯仰速率曾达到 9.875 rad/s。大 yaw 和 roll 保持纯力矩零输出。交还未确认时停止操作并核实电控状态。禁止将全轴纯力矩清零当作释放操作，pitch 可能因失去支撑而下坠。
+
+[现场验证记录](<FIELD_VALIDATION.md>)列出标定范围、连续预览和阶跃的实测表现、扰动后的稳定时间、预测误差以及高位交还限制。
+
+## 离线仿真与研究
+
+仿真命令不带 `--device`。相同的 `--mode mpc` 在仿真中使用 Python 三自由度 MPC。`--direct` 只关闭界面，无法隔离实机访问。
+
+```bash
+python3 python/visualization/ui.py --mode mpc
+```
+
+- [动力学接口](<include/gimbal_dynamics/c_api.h>) 与 [GimbalEnv](<python/gimbal_env.py>) 提供四自由度与 roll 锁定三自由度模型。界面还支持 `torque`、`pid` 和 `rl` 仿真。
+- [三轴位置预览](<src/gimbal_control/preview_servo.cpp>)、[三自由度 MPC](<python/mpc/controller.py>) 和 [pitch 独立控制器](<src/gimbal_control/pitch_controller.cpp>) 的参数分别维护。MPC 权重、Smith 延迟补偿和 `PITCH_DEDICATED` 用于相应的 MPC 分支。
+- [仿真采集](<python/acquisition/collect_roll_locked.py>) 和 [参数辨识](<python/identification/roll_locked_fit.py>) 可离线生成与验证模型。界面读取的[本车默认参数](<data/roll_locked_model_real.npz>)来自简化仿真模型，惯量取 [CAD 先验](<python/params.py>)。现场位置映射、负载补偿和短时预测修正另用实测数据确定。

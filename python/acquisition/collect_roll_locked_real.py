@@ -1,15 +1,15 @@
 """roll 轴锁定三自由度数据采集（现场设备）。
 
-拍摄车交付时 roll 已由机械锁定。本脚本通过 device_ipc 接管四轴纯力矩，用
-set_roll_lock 打开姿态滤波的 roll 固定模式（IPC 同时屏蔽 roll 力矩），按
-collect_roll_locked.py 的分段协议在三轴闭环采集，保存格式与仿真数据一致。
+拍摄车交付时 roll 已由机械锁定。本脚本通过 device_ipc 写入三轴力矩，roll 力矩指令
+始终为零。set_roll_lock 打开姿态滤波的 roll 固定模式，采集使用 collect_roll_locked.py
+的分段协议，保存格式与仿真数据一致。
 
 与仿真采集的区别：
   * 时间按 10 ms 实时节拍推进，24 段 × 300 点约 72 s，另加每段保持时间；
   * 初始状态取实测值，参考轨迹按实测首点平移；
   * roll 角取 reset() 后第一帧的原始测量，全部分段共用；
   * PID 不含前馈；
-  * 小 yaw 与 pitch 的硬限位取手动遥控端点内侧 0.03 rad；采集目标在硬限位内侧再留 0.07 rad 并填满该区间；实际越界时丢弃该段重采；
+  * 小 yaw 与 pitch 的硬限位取手动遥控端点内侧 0.03 rad，目标再留 0.07 rad。越界立即交还控制权并中止采集。
   * 小 yaw 与 pitch 的目标位置经过速度、加速度受限的平滑，避免目标切换造成力矩饱和与机械冲击。
 
 运行前确认拍摄车静止、roll 已机械锁定、串口通信服务端已启动。
@@ -41,7 +41,6 @@ from device_ipc import Device
 SEGMENTS = 24
 POINTS = 300
 HOLD_POINTS = 300
-MAX_ATTEMPTS = 6
 TARGET_MARGIN = 0.07
 # static 分段平移后目标与实测首点只差浮点舍入量，低于该阈值的偏差不参与范围缩放
 TARGET_SCALE_TOLERANCE = 1.0e-9
@@ -69,6 +68,18 @@ TORQUE_LIMIT = np.array([params.AXIS_TORQUE_LIMIT[joint] for joint in JOINTS],
 def joint_vector(frame, name: str) -> np.ndarray:
     values = getattr(frame, name)
     return np.array([values[joint] for joint in JOINTS], dtype=float)
+
+
+def checked_position(device: Device, frame) -> np.ndarray:
+    current = joint_vector(frame, "angle")
+    for column, joint in LIMITED_COLUMNS:
+        low, high = JOINT_LIMITS[joint]
+        if not low <= current[column] <= high:
+            device.release()
+            raise RuntimeError(
+                f"{JOINT_NAMES[column]} 实际位置 {current[column]:.4f} rad 超出硬限位 "
+                f"[{low:.4f}, {high:.4f}] rad，采集已中止")
+    return current
 
 
 def write_torque(device: Device, command: np.ndarray) -> None:
@@ -119,22 +130,23 @@ def hold(device: Device, target_q: np.ndarray, target_v: np.ndarray, points: int
          frame, initial_integral: np.ndarray):
     """沿保持目标轨迹做 PID 保持，返回末帧与积分状态。"""
     integral = np.array(initial_integral, dtype=float, copy=True)
+    current = checked_position(device, frame)
     deadline = time.monotonic() + DT
     for k in range(points):
-        current = joint_vector(frame, "angle")
         velocity = joint_vector(frame, "velocity")
         command, integral = pid_command(target_q[k] - current, integral, target_v[k],
                                         velocity)
         write_torque(device, command)
         deadline = pace(deadline)
         frame = device.update()
+        current = checked_position(device, frame)
     return frame, integral
 
 
 def hold_at_current(device: Device, points: int, initial_integral: np.ndarray):
     """大 yaw 保持当前角，小 yaw 平滑回到 0，pitch 到 -0.1，返回末帧与积分状态。"""
     frame = device.update()
-    held = joint_vector(frame, "angle")
+    held = checked_position(device, frame)
     target_q = np.tile(held, (points, 1))
     target_v = np.zeros((points, 3))
     target, velocity = smooth_joint_target(
@@ -180,7 +192,7 @@ def fit_target(target_q: np.ndarray, target_v: np.ndarray,
 
 def run_segment(device: Device, target_q: np.ndarray, target_v: np.ndarray,
                 initial_frame, initial_integral: np.ndarray, points: int):
-    """按目标轨迹推进一段；小 yaw 或 pitch 实际越界时返回 None。"""
+    """按目标轨迹推进一段，小 yaw 或 pitch 实际越界时立即交还控制权并中止采集。"""
     q = np.zeros((points, 3))
     qdot = np.zeros((points, 3))
     tau = np.zeros((points, 3))
@@ -192,13 +204,8 @@ def run_segment(device: Device, target_q: np.ndarray, target_v: np.ndarray,
     frame = initial_frame
     deadline = time.monotonic() + DT
     for k in range(points):
-        current = joint_vector(frame, "angle")
+        current = checked_position(device, frame)
         velocity = joint_vector(frame, "velocity")
-        for column, joint in LIMITED_COLUMNS:
-            low, high = JOINT_LIMITS[joint]
-            if current[column] < low or current[column] > high:
-                write_torque(device, np.zeros(3))
-                return None
         command, integral = pid_command(
             target_q[k, list(JOINTS)] - current, integral,
             target_v[k, list(JOINTS)], velocity)
@@ -222,12 +229,12 @@ def collect(arguments) -> None:
     rng = np.random.default_rng(arguments.seed)
     device = Device(arguments.shm_name, arguments.sample_timeout)
     try:
-        device.write_torque(np.zeros(4))
         device.reset()
         first = device.update()
+        checked_position(device, first)
         locked_angle = float(first.angle[1])
         device.set_roll_lock(locked_angle)
-        print(f"锁定角 {locked_angle:.4f} rad；接管四轴纯力矩，roll 力矩由 IPC 屏蔽")
+        print(f"锁定角 {locked_angle:.4f} rad，roll 力矩指令始终为零")
 
         q = np.zeros((arguments.segments, arguments.points, 3))
         qdot = np.zeros_like(q)
@@ -245,39 +252,29 @@ def collect(arguments) -> None:
         integral = np.zeros(3)
         for segment in range(arguments.segments):
             kind = KINDS[segment % len(KINDS)]
-            record = None
-            for _attempt in range(MAX_ATTEMPTS):
-                settled, integral = hold_at_current(device, arguments.hold_points,
-                                                    integral)
-                start_angle = joint_vector(settled, "angle")
-                target_q, target_v = reference(rng, arguments.points, kind, 1.0)
-                offset = start_angle - target_q[0, list(JOINTS)]
-                target_q[:, list(JOINTS)] += offset
-                if not fit_target(target_q, target_v, start_angle):
-                    print(f"第 {segment:2d} 段目标超出安全区间，丢弃重采")
-                    continue
-                for column, joint, max_velocity, max_acceleration, track_gain in (
-                        (SMALL_YAW_COLUMN, SMALL_YAW_JOINT,
-                         SMALL_YAW_TARGET_MAX_VELOCITY, SMALL_YAW_TARGET_MAX_ACCELERATION,
-                         SMALL_YAW_TARGET_TRACK_GAIN),
-                        (PITCH_COLUMN, PITCH_JOINT,
-                         PITCH_TARGET_MAX_VELOCITY, PITCH_TARGET_MAX_ACCELERATION,
-                         PITCH_TARGET_TRACK_GAIN)):
-                    target, velocity = smooth_joint_target(
-                        float(start_angle[column]), target_q[:, joint],
-                        max_velocity, max_acceleration, track_gain)
-                    target_q[:, joint] = target
-                    target_v[:, joint] = velocity
-                result = run_segment(device, target_q, target_v, settled, integral,
-                                     arguments.points)
-                if result is not None:
-                    record = result
-                    integral = record["integral"]
-                    break
-                print(f"第 {segment:2d} 段实际超出限位，丢弃重采")
-            if record is None:
-                raise RuntimeError(
-                    f"第 {segment} 段连续 {MAX_ATTEMPTS} 次超出限位，检查初始姿态或保持时间")
+            settled, integral = hold_at_current(device, arguments.hold_points, integral)
+            start_angle = joint_vector(settled, "angle")
+            target_q, target_v = reference(rng, arguments.points, kind, 1.0)
+            offset = start_angle - target_q[0, list(JOINTS)]
+            target_q[:, list(JOINTS)] += offset
+            if not fit_target(target_q, target_v, start_angle):
+                raise RuntimeError(f"第 {segment} 段保持末位置超出目标安全区间，采集已中止")
+            for column, joint, max_velocity, max_acceleration, track_gain in (
+                    (SMALL_YAW_COLUMN, SMALL_YAW_JOINT,
+                     SMALL_YAW_TARGET_MAX_VELOCITY, SMALL_YAW_TARGET_MAX_ACCELERATION,
+                     SMALL_YAW_TARGET_TRACK_GAIN),
+                    (PITCH_COLUMN, PITCH_JOINT,
+                     PITCH_TARGET_MAX_VELOCITY, PITCH_TARGET_MAX_ACCELERATION,
+                     PITCH_TARGET_TRACK_GAIN)):
+                target, velocity = smooth_joint_target(
+                    float(start_angle[column]), target_q[:, joint],
+                    max_velocity, max_acceleration, track_gain)
+                target_q[:, joint] = target
+                target_v[:, joint] = velocity
+            record = run_segment(device, target_q, target_v, settled, integral, arguments.points)
+            if segment + 1 == arguments.segments:
+                device.release()
+            integral = record["integral"]
 
             q[segment] = record["q"]
             qdot[segment] = record["qdot"]
@@ -330,10 +327,7 @@ def collect(arguments) -> None:
                   f"{qdot[:, :, column].max():.4f}] rad/s")
         print(f"力矩范围 [{tau.min():.4f}, {tau.max():.4f}] N·m")
     finally:
-        try:
-            device.write_torque(np.zeros(4))
-        finally:
-            device.close()
+        device.close()
 
 
 def main() -> None:
