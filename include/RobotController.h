@@ -53,8 +53,8 @@
 //   大 yaw 目标为世界系方位角 psi_b = base_yaw + 大 yaw 关节角，控制器按底盘 yaw 及其
 //   导数外推换算为关节目标；小 yaw、pitch 目标仍为关节角。大 yaw 速度反馈以相对地面的
 //   角速度为基准，摩擦前馈、轴间耦合和阻尼增益调度按关节量。大 yaw 目标参考速度上限为
-//   2.3 rad/s、滚动目标制动前馈速度截断为 1.75 rad/s，两者按关节（电机）速度计算；小 yaw、
-//   pitch 的参考速度上限也按关节速度。当前底盘反解量见
+//   6 rad/s、滚动目标制动前馈速度截断为 1.75 rad/s，两者按对地角速度计算；小 yaw、pitch
+//   的参考速度上限按关节速度。当前底盘反解量见
 //   MpcSolution::base_yaw、base_yaw_rate、base_yaw_acceleration、slope_angle、slope_direction、
 //   world_big_yaw、world_big_yaw_rate。
 //   RobotController 使用强制控制：不检查控制权、数据时效、roll 回显、目标范围、温度、

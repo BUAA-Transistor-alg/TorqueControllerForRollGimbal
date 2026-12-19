@@ -941,7 +941,8 @@ void run_preview(TcrgUiMpcWorker* worker) {
         }
         input_lock.unlock();
         const Scene scene{worker->context, &worker->model, worker->locked_angle,
-            {obs.slope_angle, obs.slope_direction}, {{}, obs.base_yaw, yaw_rate, yaw_acceleration}};
+            {obs.slope_angle, obs.slope_direction}, {{}, obs.base_yaw, yaw_rate, yaw_acceleration},
+            worker->session != nullptr};
         const auto pitch = tcrg::device::calibrated_pitch(encoder[1], encoder[2], motor.velocity[2], motor.velocity[3]);
         const tcrg::control::MotorState measured{encoder, {motor.velocity[0], motor.velocity[2], motor.velocity[3]},
             pitch.angle, pitch.velocity};
