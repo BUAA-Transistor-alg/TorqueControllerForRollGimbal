@@ -44,7 +44,7 @@ int main() {
         return s.mpc.state == MpcState::Active && s.mpc.solution;
     });
     check(state.mpc.simulated && !state.mcu.valid && !state.imu.valid, "仿真状态错误");
-    check(!state.chassis.valid && state.chassis.yaw_filter_time_constant == .03 &&
+    check(!state.chassis.valid && state.chassis.yaw_filter_time_constant == .2 &&
           state.chassis.tilt_filter_time_constant == 1. &&
           state.chassis.base_motion_time_constant == .03 &&
           state.chassis.base_yaw == state.mpc.solution->base_yaw &&

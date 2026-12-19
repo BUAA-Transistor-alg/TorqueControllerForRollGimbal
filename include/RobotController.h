@@ -52,7 +52,9 @@
 // 四、当前目标、速度反馈与强制控制
 //   大 yaw 目标为世界系方位角 psi_b = base_yaw + 大 yaw 关节角，控制器按底盘 yaw 及其
 //   导数外推换算为关节目标；小 yaw、pitch 目标仍为关节角。大 yaw 速度反馈以相对地面的
-//   角速度为基准，摩擦前馈、轴间耦合和阻尼增益调度按关节量。当前底盘反解量见
+//   角速度为基准，摩擦前馈、轴间耦合和阻尼增益调度按关节量。大 yaw 目标参考速度上限为
+//   6 rad/s、滚动目标制动前馈速度截断为 1.75 rad/s，两者按对地角速度计算；小 yaw、pitch
+//   的参考速度上限按关节速度。当前底盘反解量见
 //   MpcSolution::base_yaw、base_yaw_rate、base_yaw_acceleration、slope_angle、slope_direction、
 //   world_big_yaw、world_big_yaw_rate。
 //   RobotController 使用强制控制：不检查控制权、数据时效、roll 回显、目标范围、温度、
@@ -81,7 +83,7 @@
 //       （base_yaw_rate + 大 yaw 关节角速度）和小 yaw 速度投影得到，再与 pitch 角度差分融合。
 //       复位首帧用原始电机速度初始化；这些估计值写入 MpcSolution::velocity。
 //     base_yaw：PoseTracker yaw EKF 输出的底盘对地 yaw，多圈连续；EKF 输入为头部 IMU 和
-//       关节反解，默认时间常数 0.03 s，是目标换算和世界系速度计算的基准。
+//       关节反解，默认时间常数 0.2 s，是目标换算和世界系速度计算的基准。
 //     base_yaw_rate：BaseYawMotion 对 base_yaw 做一阶低通得到的底盘 yaw 角速度，时间常数
 //       0.03 s；没有限幅。MPC 的目标外推、Scene、大 yaw 世界系速度和 joint_pitch_rate 使用它。
 //     base_yaw_acceleration：BaseYawMotion 对 yaw 角速度再做一阶低通得到的角加速度，时间常数
@@ -114,7 +116,7 @@
 //     base_yaw_rate：同 MpcSolution::base_yaw_rate，BaseYawMotion 滤波后的角速度。
 //     base_yaw_acceleration：同 MpcSolution::base_yaw_acceleration，滤波并限幅到 ±8 rad/s²。
 //     base_yaw_acceleration_unclamped：BaseYawMotion 限幅前的角加速度，用于观察滤波冲击。
-//     yaw_filter_time_constant：PoseTracker yaw EKF 时间常数，默认 0.03 s。
+//     yaw_filter_time_constant：PoseTracker yaw EKF 时间常数，默认 0.2 s。
 //     tilt_filter_time_constant：PoseTracker 倾斜滤波时间常数，默认 1.0 s。
 //     base_motion_time_constant：BaseYawMotion 滤波时间常数，默认 0.03 s。
 //

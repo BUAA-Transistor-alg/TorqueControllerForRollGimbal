@@ -51,7 +51,7 @@ struct MpcChassisFilter {
     double base_yaw_rate{};          // BaseYawMotion 滤波后的底盘 yaw 角速度，MPC 使用，rad/s
     double base_yaw_acceleration{};  // BaseYawMotion 滤波并限幅后的 yaw 角加速度，MPC 使用，rad/s²
     double base_yaw_acceleration_unclamped{};  // BaseYawMotion 限幅前的 yaw 角加速度，rad/s²
-    double yaw_filter_time_constant{.03};    // PoseTracker yaw EKF 时间常数，s
+    double yaw_filter_time_constant{.2};     // PoseTracker yaw EKF 时间常数，s
     double tilt_filter_time_constant{1.};    // PoseTracker 倾斜滤波时间常数，s
     double base_motion_time_constant{.03};   // BaseYawMotion 滤波时间常数，s
 };

@@ -8,7 +8,7 @@ namespace tcrg::control {
 namespace {
 constexpr double kTurn = 6.2831853071795864769;
 constexpr Axes kp{20., 5., 13.5};
-constexpr Axes kd{2.5, .21, .45};
+constexpr Axes kd{1.72, .21, .45};
 constexpr Axes ki{38., 12., 30.};
 constexpr Axes inertia_ratio{.76, .66, .88};
 constexpr Axes sliding{.18, .015, .151};
@@ -16,7 +16,8 @@ constexpr Axes viscous{.13, .14, .068};
 constexpr Axes friction_speed{.105, .075, .095};
 constexpr int joint[]{0, 2, 3};
 constexpr Axes max_bias{.42, .22, .34};
-constexpr Axes max_velocity{12., 2., 1.8};
+// 大 yaw 在会话目标路径按对地参考速度限幅；小 yaw、pitch 按关节参考速度。
+constexpr Axes max_velocity{6., 2., 1.8};
 constexpr Axes max_accel{10., 14., 14.};
 constexpr Axes max_slew{54., 19., 60.};  // N·m/s
 constexpr Axes bandwidth{30., 33., 36.};
@@ -40,21 +41,26 @@ inline double bounded(double value, double limit) {
     return std::clamp(value, -limit, limit);
 }
 
-double reference_acceleration(int j, double delta, double velocity) {
+double reference_acceleration(int j, double delta, double velocity, double base_rate = 0.) {
     const double w = bandwidth[j], amax = max_accel[j];
     const double desired = .5*w*delta / std::sqrt(1. + .25*w*w*std::abs(delta)/(1.44*amax));
+    if (j == 0) {
+        // 大 yaw 参考速度上限按对地角速度：base_rate + 关节参考速度。
+        const double cruise = bounded(base_rate + desired, max_velocity[0]) - base_rate;
+        return amax * std::tanh(2.*w*(cruise - velocity) / amax);
+    }
     const double cruise = bounded(desired, max_velocity[j]);
     return amax * std::tanh(2.*w*(cruise - velocity) / amax);
 }
 
 // 固定终点的大 yaw 运动中，提前 20 ms 估计制动加速度的变化。
 // 只在减速过渡段调整前馈，避免起动时提前加速或在保持时引入速度噪声。
-double brake_lead(double distance, double speed, double acceleration) {
+double brake_lead(double distance, double speed, double acceleration, double base_rate = 0.) {
     const double weight = std::clamp((std::abs(speed)-.18)/.62, 0., 1.);
     if (weight == 0. || distance*speed <= 0.) return 0.;
     double v = speed, a = acceleration;
     for (int i = 0; i < 4; ++i) {
-        a = reference_acceleration(0, distance, v);
+        a = reference_acceleration(0, distance, v, base_rate);
         distance -= kTick*(v+.5*kTick*a);
         v += kTick*a;
     }
@@ -408,17 +414,29 @@ Axes PreviewServo::command(const Scene& scene, const TcrgRollLockedState& state,
         if (rolling_cursor >= 0) {
             const double speed = (targets[5][j] - targets[1][j]) / .02;
             const double second = targets[5][j] - 2.*targets[3][j] + targets[1][j];
-            if (std::abs(speed) <= max_velocity[j] && std::abs(second) <= 1.5e-4*amax) {
-                // 大范围连续偏航在 1 rad/s 以上仍需按目标速度补偿制动曲线；大 yaw 速度截断上限为 10 rad/s。
-                const double s = bounded(speed, j == 0 ? 10. : 1.);
+            const bool world_big_yaw = j == 0 && scene.world_big_yaw_target;
+            // 目标点 1、5 在 10 ms、30 ms；大 yaw 对地速度需加回这两点的底盘 yaw 外推差。
+            const double base_interval = world_big_yaw
+                ? scene.base.yaw_rate + .02*scene.base.yaw_acceleration : 0.;
+            const double world_speed = speed + base_interval;
+            const double world_second = second +
+                (world_big_yaw ? .0001*scene.base.yaw_acceleration : 0.);
+            const double limit_speed = world_big_yaw ? world_speed : speed;
+            const double limit_second = world_big_yaw ? world_second : second;
+            if (std::abs(limit_speed) <= max_velocity[j] && std::abs(limit_second) <= 1.5e-4*amax) {
+                // 大 yaw 制动前馈速度截断为 1.75 rad/s 对地速度；换算回关节速度用于制动曲线。
+                const double s = world_big_yaw
+                    ? bounded(world_speed, 1.75) - base_interval
+                    : bounded(speed, j == 0 ? 1.75 : 1.);
                 const double z = .25*w*std::abs(s)/(1.44*amax);
                 delta += (2.*s/w) * (std::hypot(1., z) + z - 1.);
                 // 高速跟随时制动曲线的斜率很小。按逆函数导数修正起步形成的欠程，
                 // 只处理沿轨迹方向的滞后，保留换向前和轨迹跳变时的限速、限加速度。
-                if (j == 0 && std::abs(s) > 1.) {
+                const double high_speed = world_big_yaw ? world_speed : s;
+                if (j == 0 && std::abs(high_speed) > 1.) {
                     const double lag = std::copysign(1., s)*(targets[1][j]-q_[j]-.01*speed);
                     const double gain = (1.+2.*z*z)/std::hypot(1., z) + 2.*z - 1.;
-                    const double blend = std::clamp((std::abs(s)-1.)/.35, 0., 1.);
+                    const double blend = std::clamp((std::abs(high_speed)-1.)/.35, 0., 1.);
                     delta += std::copysign(blend*gain*std::clamp(lag-.002, 0., .05), s);
                 }
                 // 平滑目标以 40 ms 间隔估计加速度，消除预览滤波的转向误差。
@@ -428,7 +446,8 @@ Axes PreviewServo::command(const Scene& scene, const TcrgRollLockedState& state,
                 delta -= lead[j]*a*blend;
             }
         }
-        acceleration[j] = reference_acceleration(j, delta, v_[j]);
+        acceleration[j] = reference_acceleration(j, delta, v_[j],
+                                                  j == 0 && scene.world_big_yaw_target ? scene.base.yaw_rate : 0.);
     }
     // 两根 yaw 同时加速会叠加负载，力矩受变化率限制后两轴实际起动时刻不同。
     // 只在同时快速起动时限制参考加速度，保留减速、换向及平滑跟踪的制动能力。
@@ -513,7 +532,8 @@ Axes PreviewServo::command(const Scene& scene, const TcrgRollLockedState& state,
     else yaw_ticks_ = pitch_ticks_ = slow_ticks_ = 0;
     pitch_rise_speed_ = fixed_pitch && v_[2] > .015 ? std::max(pitch_rise_speed_, v_[2]) : 0.;
     const double braking_feed = fixed_yaw ? brake_lead(targets.back()[0]-q_[0], v_[0],
-                                                       acceleration[0]/inertia_ratio[0]) : 0.;
+                                                       acceleration[0]/inertia_ratio[0],
+                                                       scene.world_big_yaw_target ? scene.base.yaw_rate : 0.) : 0.;
     constexpr double yaw_ratio = .18;
     const double same_direction = std::clamp(v_[0]*v_[1]/.025, 0., 1.);
     yaw_activity_ = std::max(level, .96*yaw_activity_);
@@ -802,6 +822,11 @@ Trajectory PreviewServo::predict(const Scene& scene, const TcrgRollLockedState& 
         return result;
     }
     PitchContinuation pitch{};
+    const bool world_big_yaw = scene.world_big_yaw_target;
+    const auto base_shift = [&](double t) {
+        return scene.base.yaw_rate*t + .5*scene.base.yaw_acceleration*t*t;
+    };
+    const double target_back_time = kSteps*kTick;
     auto extend = [&](double steps) {
         Axes point = targets.back();
         // 相对于当前预测窗口再延长 130 ms，窗口传输耗时单独补足。
@@ -809,6 +834,9 @@ Trajectory PreviewServo::predict(const Scene& scene, const TcrgRollLockedState& 
         for (int j = 0; j < 3; ++j) {
             const double delta = t*bounded(slope[j] + (.02 + .5*t)*curvature[j], max_velocity[j]);
             point[j] += j == 2 ? pitch.advance(t, delta) : delta;
+            // 大 yaw 目标窗口是世界系目标换算后的关节目标；延拓时把世界系位移换回关节目标。
+            if (j == 0 && world_big_yaw)
+                point[0] += base_shift(target_back_time) - base_shift(target_back_time + t);
             if (j) point[j] = std::clamp(point[j], limits_.lower[j], limits_.upper[j]);
         }
         return point;
@@ -824,8 +852,15 @@ Trajectory PreviewServo::predict(const Scene& scene, const TcrgRollLockedState& 
                 return targets[k][j] + fraction*(targets[k+1][j]-targets[k][j]);
             };
             const double a = targets.back()[j], b = past(last-8), c = past(last-16);
-            slope[j] = bounded((a-b)/.04, max_velocity[j]);
-            curvature[j] = bounded((a-2.*b+c)/.0016, max_accel[j]);
+            double slope_value = (a-b)/.04;
+            double curvature_value = (a-2.*b+c)/.0016;
+            if (j == 0 && world_big_yaw) {
+                // 尾部 40 ms 的世界系目标速度、加速度：关节差分加回底盘 yaw 的贡献。
+                slope_value += scene.base.yaw_rate + .18*scene.base.yaw_acceleration;
+                curvature_value += scene.base.yaw_acceleration;
+            }
+            slope[j] = bounded(slope_value, max_velocity[j]);
+            curvature[j] = bounded(curvature_value, max_accel[j]);
         }
         pitch = pitch_continuation(targets, last, fraction);
         for (int k = 1; k <= count; ++k) future[last+k] = extend(k-fraction);

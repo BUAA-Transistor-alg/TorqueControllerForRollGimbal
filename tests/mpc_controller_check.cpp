@@ -100,7 +100,7 @@ void check_world_base_motion() {
     check(context != nullptr, "创建旋转底盘测试上下文失败");
     constexpr double base_rate = .5;
     Scene scene{context.get(), &detail::field_model(), tcrg::device::kCalibratedRoll, {},
-                {{}, 0., base_rate, 0.}};
+                {{}, 0., base_rate, 0.}, true};
     TcrgRollLockedState state{{0., 0., -.12}, {}};
     Axes zero{}, applied{};
     check(tcrg_roll_locked_inverse_dynamics(scene.context, scene.model, scene.roll, &scene.terrain,
@@ -128,8 +128,32 @@ void check_world_base_motion() {
     }
     check(worst_world < .02 && worst_rate < .05, "底盘旋转时大 yaw 未保持世界系方位角");
     // 电机限幅仍检查关节角速度，不把世界系速度当成电机速度。
-    check(std::abs(state.velocity[0]) < 12. && std::abs(state.velocity[0] + base_rate) < .05,
+    check(std::abs(state.velocity[0]) < 6. && std::abs(state.velocity[0] + base_rate) < .05,
           "旋转底盘下关节速度或世界系速度异常");
+}
+
+void check_world_reference_speed() {
+    std::unique_ptr<TcrgContext, decltype(&tcrg_context_destroy)> context(tcrg_context_create(1), tcrg_context_destroy);
+    check(context != nullptr, "创建旋转底盘速度测试上下文失败");
+    constexpr double base_rate = 3.;
+    Scene scene{context.get(), &detail::field_model(), tcrg::device::kCalibratedRoll, {},
+                {{}, 0., base_rate, 0.}, true};
+    TcrgRollLockedState state{};
+    Axes zero{}, applied{};
+    check(tcrg_roll_locked_inverse_dynamics(scene.context, scene.model, scene.roll, &scene.terrain,
+          &scene.base, &state, zero.data(), applied.data()) == 0, "旋转底盘速度测试初始力矩失败");
+    PreviewServo servo;
+    servo.reset(state, applied, detail::field_limits);
+    // 目标世界系速度 10 rad/s，关节目标速度 7 rad/s；参考速度按对地速度限制到 6 rad/s。
+    Samples targets{};
+    for (int i = 0; i < kSteps; ++i) targets[i] = {7.*(i+1)*kTick, 0., 0.};
+    double max_world = 0.;
+    for (int n = 0; n < 400; ++n) {
+        for (int i = 0; i < kSteps; ++i) targets[i][0] += 7.*kTick;
+        servo.command(scene, state, targets);
+        max_world = std::max(max_world, base_rate + servo.reference_velocity()[0]);
+    }
+    check(max_world <= 6. + 1.e-9 && max_world > 5.9, "大 yaw 参考速度未按对地速度限制");
 }
 
 void check_authority_target() {
@@ -442,7 +466,7 @@ void check_unavailable() {
     });
     for (const auto& point : held.solution->control_targets) check(point == Axes{}, "失权时控制目标未保持实际角");
     for (const auto& point : held.solution->target_window) check(point == Axes{}, "失权时目标窗口未保持实际角");
-    check(!held.solution->chassis.valid && held.solution->chassis.yaw_filter_time_constant == .03 &&
+    check(!held.solution->chassis.valid && held.solution->chassis.yaw_filter_time_constant == .2 &&
           held.solution->chassis.tilt_filter_time_constant == 1. &&
           held.solution->chassis.base_motion_time_constant == .03 &&
           held.solution->chassis.absorbed_angle == std::array<double, 4>{},
@@ -482,6 +506,7 @@ int main(int argc, char** argv) {
     check_targets();
     check_world_targets();
     check_world_base_motion();
+    check_world_reference_speed();
     check_authority_target();
     check_feedback_copy();
     check_frequency();

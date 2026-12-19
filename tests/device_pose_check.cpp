@@ -908,8 +908,8 @@ bool check_tracker_configuration() {
                tracker.tilt_time_constant());
         return false;
     }
-    if (tracker.yaw_time_constant() != 0.03) {
-        printf("[失败] yaw 时间常数的默认值不是 0.03 s，实际 %.6f\n",
+    if (tracker.yaw_time_constant() != 0.2) {
+        printf("[失败] yaw 时间常数的默认值不是 0.2 s，实际 %.6f\n",
                tracker.yaw_time_constant());
         return false;
     }

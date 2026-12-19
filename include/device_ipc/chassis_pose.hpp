@@ -43,8 +43,8 @@ namespace math = tcrg::gimbal_dynamics::math;
 // 倾斜滤波的默认时间常数（秒），默认取 1.0
 inline constexpr double kDefaultTiltTimeConstant = 1.0;
 
-// yaw 角 EKF 滤波的默认时间常数（秒），默认取 0.03
-inline constexpr double kDefaultYawTimeConstant = 0.03;
+// yaw 角 EKF 滤波的默认时间常数（秒），默认取 0.2
+inline constexpr double kDefaultYawTimeConstant = 0.2;
 
 // 头部 IMU 的一帧测量
 struct ImuMeasurement {
