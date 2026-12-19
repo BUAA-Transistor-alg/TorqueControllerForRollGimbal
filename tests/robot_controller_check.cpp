@@ -45,17 +45,12 @@ int main() {
     });
     check(state.mpc.simulated && !state.mcu.valid && !state.imu.valid, "仿真状态错误");
 
-    // 非法目标不改变已设置的拍摄控制量。
+    // 目标范围保护已移除；超出旧范围的目标仍会提交并同时更新拍摄控制。
     controller.set_capture_control(false, false);
-    bool rejected = false;
-    try {
-        controller.set(Axes{0., 0., 1.0}, CaptureControl{true, true});
-    } catch (const std::invalid_argument&) {
-        rejected = true;
-    }
-    check(rejected, "非法目标未被拒绝");
+    const auto wide = controller.set(Axes{0., 1., -.1}, CaptureControl{true, true});
+    check(wide != 0, "超出旧范围的目标被拒绝");
     capture = controller.capture_control();
-    check(!capture.shutter_release && !capture.lens_heater_enable, "非法目标仍修改了拍摄控制");
+    check(capture.shutter_release && capture.lens_heater_enable, "目标提交未更新拍摄控制");
 
     const auto id = controller.set({0.}, {0.}, {-.12}, CaptureControl{true, true});
     check(id != 0, "组合 set 未返回序号");

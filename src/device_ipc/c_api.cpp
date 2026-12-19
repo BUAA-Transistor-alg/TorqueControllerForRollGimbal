@@ -71,6 +71,19 @@ TcrgDevice* tcrg_device_ipc_create(const char* shm_name, double sample_timeout) 
 
 void tcrg_device_ipc_destroy(TcrgDevice* device) { delete device; }
 
+int tcrg_device_ipc_set_force_control(TcrgDevice* device, int enabled) {
+    if (device == nullptr) {
+        set_error("参数为空");
+        return 1;
+    }
+    device->client.set_force_control(enabled != 0);
+    return 0;
+}
+
+int tcrg_device_ipc_has_update(const TcrgDevice* device) {
+    return device != nullptr && device->has_update ? 1 : 0;
+}
+
 void tcrg_device_ipc_reset(TcrgDevice* device) {
     if (device == nullptr) {
         return;
@@ -92,30 +105,33 @@ int tcrg_device_ipc_update(TcrgDevice* device, TcrgDeviceObservation* observatio
         set_error("IPC 读取失败：串口通信服务端未运行或尚未发布快照");
         return 2;
     }
+    const bool force = device->client.force_control();
     const double now = snapshot.server_time;
-    if (!(now > 0.0)) {
-        set_error("服务端快照时间戳无效");
-        return 3;
-    }
-    // steady_clock 在 Linux 上是全系统一致的 CLOCK_MONOTONIC：快照时间戳落后于当前时刻
-    // 说明服务端已经不再发布，避免在冻结的数据上继续控制
-    const double current_time =
-        std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
-            .count();
-    if (now > current_time || (previous_valid && now < device->last_server_time) ||
-        current_time - now > device->sample_timeout) {
-        set_error("服务端快照超时：串口通信服务端可能已停止发布");
-        return 4;
-    }
-    if (!(snapshot.mcu_receive_time > 0.0) ||
-        snapshot.mcu_receive_time > now || current_time - snapshot.mcu_receive_time > device->sample_timeout) {
-        set_error("电控数据超时：未收到电控数据或最近一帧超过允许延迟");
-        return 5;
-    }
-    if (!(snapshot.imu_receive_time > 0.0) ||
-        snapshot.imu_receive_time > now || current_time - snapshot.imu_receive_time > device->sample_timeout) {
-        set_error("IMU 数据超时：未收到 IMU 数据或最近一帧超过允许延迟");
-        return 6;
+    if (!force) {
+        if (!(now > 0.0)) {
+            set_error("服务端快照时间戳无效");
+            return 3;
+        }
+        // steady_clock 在 Linux 上是全系统一致的 CLOCK_MONOTONIC：快照时间戳落后于当前时刻
+        // 说明服务端已经不再发布，避免在冻结的数据上继续控制
+        const double current_time =
+            std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch())
+                .count();
+        if (now > current_time || (previous_valid && now < device->last_server_time) ||
+            current_time - now > device->sample_timeout) {
+            set_error("服务端快照超时：串口通信服务端可能已停止发布");
+            return 4;
+        }
+        if (!(snapshot.mcu_receive_time > 0.0) ||
+            snapshot.mcu_receive_time > now || current_time - snapshot.mcu_receive_time > device->sample_timeout) {
+            set_error("电控数据超时：未收到电控数据或最近一帧超过允许延迟");
+            return 5;
+        }
+        if (!(snapshot.imu_receive_time > 0.0) ||
+            snapshot.imu_receive_time > now || current_time - snapshot.imu_receive_time > device->sample_timeout) {
+            set_error("IMU 数据超时：未收到 IMU 数据或最近一帧超过允许延迟");
+            return 6;
+        }
     }
     if (!all_finite(snapshot.joints.angle, 4) ||
         !all_finite(snapshot.joints.velocity, 4) || !all_finite(snapshot.torque, 4)) {
@@ -131,7 +147,8 @@ int tcrg_device_ipc_update(TcrgDevice* device, TcrgDeviceObservation* observatio
 
     if (device->field_calibration)
         tcrg::device::calibrate_measurement(snapshot.imu, snapshot.joints);
-    const double elapsed = previous_valid ? now - device->last_server_time : 0.0;
+    const double elapsed = previous_valid && (!force || now >= device->last_server_time)
+        ? now - device->last_server_time : 0.0;
     const tcrg::device::PoseSolution solution =
         device->tracker.update(snapshot.imu, snapshot.joints, elapsed);
 
@@ -277,15 +294,17 @@ static int write_torque(TcrgDevice* device, const double torque[4], int allowed_
         return 1;
     }
     if (review) *review = {};
-    if (!device || !torque || !device->has_update) {
+    const bool force = device != nullptr && device->client.force_control();
+    if (!device || !torque || (!force && !device->has_update)) {
         set_error("写入力矩前需要有效的设备快照");
         return 1;
     }
-    if (!all_finite(torque, 4)) {
+    if (!force && !all_finite(torque, 4)) {
         set_error("力矩包含非有限值");
         return 2;
     }
     double masked[4] = {torque[0], torque[1], torque[2], torque[3]};
+    // roll 轴机械锁定，任何模式下指令力矩都保持零。
     tcrg::device::mask_locked_roll_torque(masked);
     tcrg::device::MotorLimit limit;
     if (!device->client.write_torque(masked, allowed_warnings, limit, review)) {

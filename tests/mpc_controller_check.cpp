@@ -66,7 +66,6 @@ void check_targets() {
     sequence.replace({{0., 0., 0.}, {.001, .01, -.02}});
     check(std::abs(sequence.sample(initial, yaw).points[0][0] - (yaw-.01)) < 1.e-12, "替换时丢失圈数");
     const auto id = sequence.replace({{.3, .2, -.1}, {.4, .3, -.2}});
-    invalid([&] { sequence.replace({{.2, 0., .01}, {0., 0., std::nan("")}}); });
     const auto frame = sequence.sample(initial, .3);
     check(frame.sequence == id && !frame.offset && frame.points[0] == Axes{.3, .2, -.1} &&
           frame.points[1] == frame.points[0] && frame.points[3] == Axes{.4, .3, -.2}, "新目标未从第一点开始");
@@ -201,9 +200,9 @@ void check_thread() {
     invalid([&] { controller.start("relative"); });
     invalid([&] { controller.set_targets({}); });
     invalid([&] { controller.set_targets({}, {0.}, {0.}); });
-    invalid([&] { controller.set_targets({{0., 1., -.1}}); });
-    invalid([&] { controller.set_targets({{0., .1, .154}}); });
-    invalid([&] { controller.set_targets({{std::nan(""), .1, 0.}}); });
+    check(controller.set_targets({{0., 1., .154}}) != 0, "目标范围保护未移除");
+    check(controller.set_targets({{std::nan(""), std::nan(""), std::nan("")}}) != 0,
+          "非有限目标被拒绝");
     const Axes initial{-.1, .02, -.12};
     std::vector<Axes> path;
     for (int i = 0; i < 80; ++i) path.push_back({-.1+.002*i, .02-.001*i, -.12+.0008*i});
@@ -297,14 +296,18 @@ void check_concurrent() {
 void check_unavailable() {
     MpcController controller;
     controller.start("/tcrg_mpc_controller_check_absent");
-    const auto state = wait_for(controller, [](const auto& s) { return s.state == MpcState::ReadOnly; });
-    check(!state.simulated && !state.feedback && !state.solution && !state.frequency_hz &&
-          state.handover == Handover::NotAcquired && state.message.find("IPC") != std::string::npos,
-          "未接管时的反馈或状态错误");
-    check(!controller.set_targets({{0., 0., 0.}}), "只读状态仍接收指令");
+    // 强制控制模式下设备缺失仍持续尝试写入，控制线程保持活动。
+    const auto state = wait_for(controller, [](const auto& s) {
+        return s.state == MpcState::Active && s.solution && s.frequency_hz > 0.;
+    });
+    check(!state.simulated && !state.feedback && state.solution && state.handover == Handover::InControl &&
+          state.message.empty(), "设备缺失时的强制控制状态错误");
+    check(controller.set_targets({{0., 0., 0.}}) != 0, "设备缺失时仍应接收指令");
     std::this_thread::sleep_for(25ms);
-    check(controller.latest().state == MpcState::ReadOnly, "设备缺失导致线程退出");
-    check(controller.stop().handover == Handover::NotAcquired, "未接管时误报交还成功");
+    check(controller.latest().state == MpcState::Active, "设备缺失导致线程退出");
+    const auto final = controller.stop();
+    check(final.state == MpcState::Stopped, "强制控制停止状态错误");
+    check(final.handover == Handover::Confirmed, "强制控制停止时交还状态错误");
 }
 // 与现场 Python 参数逐项比对，独立的 C++ 安装包运行时不加载 Python。
 void print_field_parameters() {

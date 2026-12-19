@@ -98,6 +98,16 @@ bool check_absent_server() {
         printf("[失败] 发送失败后残留了复核结果或允许省略结果\n");
         ok = false;
     }
+    if (tcrg_device_ipc_set_force_control(device, 1) != 0 ||
+        tcrg_device_ipc_set_force_control(device, 0) != 0 ||
+        tcrg_device_ipc_set_force_control(nullptr, 1) != 1) {
+        printf("[失败] 强制控制开关参数处理错误\n");
+        ok = false;
+    }
+    if (tcrg_device_ipc_has_update(device) != 0) {
+        printf("[失败] 无有效快照时报告了有效更新\n");
+        ok = false;
+    }
     if (tcrg_device_ipc_release(device) != 0 || tcrg_device_ipc_release(device) != 0) {
         printf("[失败] 只读句柄交还操作应无副作用\n");
         ok = false;

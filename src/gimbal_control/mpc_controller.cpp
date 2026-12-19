@@ -35,32 +35,13 @@ double yaw_shift(double delta) {
     return delta - std::remainder(delta, turn);
 }
 
-void validate_initial(const Axes& point) {
-    if (!std::isfinite(point[0]))
-        throw std::invalid_argument("初始大 yaw 角含有非有限值");
-    for (int j = 1; j < 3; ++j) {
-        if (!(point[j] >= field_limits.lower[j] && point[j] <= field_limits.upper[j]))
-            throw std::invalid_argument("初始小 yaw 或 pitch 角含有非有限值或超出范围");
-    }
-}
-
-// 大 yaw 目标为世界系方位角，可跨任意圈数；小 yaw 与 pitch 仍为关节角。
-void validate_target(const Axes& point) {
-    if (!std::isfinite(point[0]))
-        throw std::invalid_argument("大 yaw 目标含有非有限值");
-    for (int j = 1; j < 3; ++j) {
-        if (!(point[j] >= field_limits.lower[j] && point[j] <= field_limits.upper[j]))
-            throw std::invalid_argument("小 yaw 或 pitch 目标含有非有限值或超出目标范围");
-    }
-}
 }  // namespace
 
 std::uint64_t TargetSequence::replace(std::vector<Axes> points) {
     if (points.empty()) throw std::invalid_argument("目标序列不能为空");
-    // 验证、展开圈数和回收旧序列都在临界区外完成。
+    // 展开圈数和回收旧序列都在临界区外完成。
     double previous = points.front()[0];
     for (auto& row : points) {
-        validate_target(row);
         row[0] += yaw_shift(previous-row[0]);
         previous = row[0];
     }
@@ -162,7 +143,7 @@ void MpcSession::publish(const Window& window, const TcrgRollLockedState& state,
     const double frequency = rate_.record(result.completed_ns);
     std::lock_guard<std::mutex> lock(output_);
     snapshot_.state = MpcState::Active;
-    if (feedback) snapshot_.handover = Handover::InControl;
+    if (feedback || force_control) snapshot_.handover = Handover::InControl;
     snapshot_.feedback = feedback;
     snapshot_.solution = result;
     snapshot_.frequency_hz = frequency;
@@ -242,7 +223,9 @@ void MpcSession::simulate(const Axes& initial) {
     if (tcrg_roll_locked_inverse_dynamics(scene.context, scene.model, scene.roll, &scene.terrain, &scene.base,
                                          &state, zero.data(), applied.data())) throw std::runtime_error(tcrg_last_error());
     PreviewServo servo;
-    servo.reset(state, applied, field_limits);
+    // 仿真与 RobotController 路径不使用目标范围与力矩限幅。
+    const ServoLimits unlimited{{-1.e6, -1.e6, -1.e6}, {1.e6, 1.e6, 1.e6}, {1.e6, 1.e6, 1.e6}, 0.};
+    servo.reset(state, applied, unlimited);
     auto deadline = PreviewClock::now();
     while (running.load()) {
         deadline += std::chrono::milliseconds(1000/kControlHz);
@@ -274,7 +257,6 @@ void MpcController::start(std::string device) {
 }
 
 void MpcController::start_simulation(Axes initial) {
-    detail::validate_initial(initial);
     session_->start({}, initial);
 }
 

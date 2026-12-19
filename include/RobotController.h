@@ -46,15 +46,18 @@
 // 三、控制边界
 //   本接口是相机检测侧写入方，写入 capture_control、四轴力矩和 vis_to_nav；由跟踪控制侧
 //   写入的 platform_drive（云台收拢、底盘控制权、底盘位移）不在本接口输入中，只通过
-//   State::mpc.feedback->all_info 读取。进入控制前拍摄通道必须空闲；接管后拍摄控制由
-//   本接口负责，停止或交还时恢复关闭。
+//   State::mpc.feedback->all_info 读取。拍摄通道是否空闲不再阻止接管；控制期间拍摄控制
+//   由本接口写入，停止时恢复关闭。
 //
-// 四、当前目标与速度反馈
+// 四、当前目标、速度反馈与强制控制
 //   大 yaw 目标为世界系方位角 psi_b = base_yaw + 大 yaw 关节角，控制器按底盘 yaw 及其
 //   导数外推换算为关节目标；小 yaw、pitch 目标仍为关节角。大 yaw 速度反馈以相对地面的
-//   角速度为基准，电机速度、加速度限幅与力矩限幅仍按关节量。当前底盘反解量见
+//   角速度为基准，摩擦前馈、轴间耦合和阻尼增益调度按关节量。当前底盘反解量见
 //   MpcSolution::base_yaw、base_yaw_rate、base_yaw_acceleration、slope_angle、slope_direction、
 //   world_big_yaw、world_big_yaw_rate。
+//   RobotController 使用强制控制：不检查控制权、数据时效、roll 回显、目标范围、温度、
+//   行程和力矩限幅，不申请独占写入锁。设备缺失或反馈异常时使用最近有效状态继续发送；
+//   roll 轴指令力矩始终为零。目标范围与非有限值输入检查均已移除。
 
 #include "gimbal_control/mpc_controller.hpp"
 

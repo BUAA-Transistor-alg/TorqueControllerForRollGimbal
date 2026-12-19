@@ -82,7 +82,15 @@ int tcrg_device_ipc_imu_feedback(const TcrgDevice* device, TcrgImuFeedback* feed
 // 将小 yaw、pitch 交还电控保持，使用与串口服务空闲状态相同的模式。
 int tcrg_device_ipc_release(TcrgDevice* device);
 
-// 读取一帧观测并反解；服务端未就绪、数据超时或包含非有限值时返回非 0
+// 强制控制模式：跳过控制权、数据时效、roll 回显、力矩/温度/行程和独占锁检查。
+// 1 开启，0 关闭。开启后 update、write_torque 仍会尝试访问设备并返回真实通信结果。
+int tcrg_device_ipc_set_force_control(TcrgDevice* device, int enabled);
+
+// 最近一次 update 是否取得了有效快照。返回 1 表示有，0 表示没有。
+int tcrg_device_ipc_has_update(const TcrgDevice* device);
+
+// 读取一帧观测并反解；服务端未就绪、数据超时或包含非有限值时返回非 0。
+// 强制模式下跳过数据超时检查；非有限值仍返回非 0，供控制线程回退到最近有效状态。
 int tcrg_device_ipc_update(TcrgDevice* device, TcrgDeviceObservation* observation);
 
 // 设置拍摄控制期望值。首次成功写入前固定发送关闭值，接管后从下一次力矩写入开始生效，
@@ -94,6 +102,7 @@ enum { TCRG_DEVICE_WRITE_REJECTED = 3, TCRG_DEVICE_WRITE_LIMIT = 4 };
 
 // 写入大 yaw、roll、小 yaw、pitch 四个分量，roll 始终强制为纯力矩零输出。
 // 首次写入前应先更新快照。只允许一个写入句柄，读取不受限制。
+// 强制模式下跳过快照、有限值、roll 回显、力矩/温度/行程和独占锁检查，仍强制 roll 为零。
 int tcrg_device_ipc_write_torque(TcrgDevice* device, const double torque[4]);
 
 // 仅在已经成功发送首条力矩后生效。原有超速接口仍要求原始编码器处于行程内。

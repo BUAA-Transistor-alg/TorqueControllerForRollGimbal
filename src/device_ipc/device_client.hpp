@@ -41,6 +41,9 @@ public:
     // 只读句柄不会占用写入权。首次发送前取得独占锁，退出时恢复电控内环。
     bool write_torque(const double torque[4], int allowed_warnings, MotorLimit& limit, TcrgDeviceWriteReview* review);
     bool release();
+    // 强制控制模式：跳过控制权、数据时效、力矩/温度/行程、回显和独占锁检查，持续尝试写入。
+    void set_force_control(bool force) { force_ = force; }
+    bool force_control() const { return force_; }
     // 设置拍摄控制期望值。首次成功写入固定发送关闭值，之后从下一次写入开始生效；
     // 交还时发送关闭值并清除期望值。
     void set_capture_control(bool shutter_release, bool lens_heater_enable);
@@ -61,6 +64,7 @@ private:
     bcl::serial_comm::SerialCommClient client_;
     bcl::serial_comm::AllInfo last_info_{};
     bool has_info_ = false;
+    bool force_ = false;
 };
 
 }  // namespace device

@@ -69,15 +69,16 @@ if (data.state == MpcState::Active && data.solution && data.solution->sequence_i
 
 | 轴 | 目标范围 | 角度约定 |
 | --- | --- | --- |
-| 大 yaw | 任意有限值 | 世界系方位角 `psi_b = base_yaw + 大 yaw 关节角`；首点按当前世界系方位角 `base_yaw + 大 yaw 关节角` 选择最近等效角，后续点按相邻最短角差展开。控制器按底盘 yaw 外推换算成关节目标；多圈路径应保证相邻转角小于 π |
-| 小 yaw | `[-0.9822, 0.9346]` | 原始编码器坐标，关节角 |
-| pitch | `[-0.4256, 0.1530]` | 标定后的关节角 |
+| 大 yaw | 任意值 | 世界系方位角 `psi_b = base_yaw + 大 yaw 关节角`；首点按当前世界系方位角 `base_yaw + 大 yaw 关节角` 选择最近等效角，后续点按相邻最短角差展开。控制器按底盘 yaw 外推换算成关节目标；多圈路径应保证相邻转角小于 π |
+| 小 yaw | 任意值 | 关节角；不检查范围 |
+| pitch | 任意值 | 关节角；不检查范围 |
 
-提交时由调用线程校验并接收整条序列，返回递增的序号。无效输入抛出 `std::invalid_argument`，原序列继续执行。停止接收目标后，提交合法序列返回 `0`。可以在启动前提交，未提交时控制器保持经过限幅的初始位形。
+提交时由调用线程接收整条序列，返回递增的序号。空序列抛出 `std::invalid_argument`，原序列继续执行。停止接收目标后，提交合法序列返回 `0`。可以在启动前提交，未提交时控制器保持初始位形。
 
 - 控制线程按 200 Hz 独立运行。提交与读取无需等待解算完成。每次提交整体替换旧序列，下一次取目标时从首点开始。同一周期内多次提交只使用最后一次。已经取走旧目标的解算仍会以原序号发布。
 - 每个目标点间隔 10 ms，整个预测窗口为 200 ms。新序列第一次解算的 5 ms 和 10 ms 目标都是第一个点，其后按 5 ms 线性插值。每次有效控制更新前进半个点，跳过重复反馈时不前进。各轴独立复制最后一个点，保持到下一次提交或停止。大 yaw 每个 5 ms 目标按该时刻外推的 `base_yaw + base_yaw_rate*t + 0.5*base_yaw_acceleration*t²` 从世界系方位角减去，得到关节目标；因此底盘旋转时关节目标自动反向补偿，以保持世界系方位角。
-- 大 yaw 的速度反馈使用相对地面的角速度 `base_yaw_rate + 大 yaw 关节角速度`；电机速度、加速度限幅、力矩限幅、摩擦前馈、轴间耦合和阻尼增益调度仍按关节量。`solution->base_yaw`、`base_yaw_rate`、`base_yaw_acceleration`、`slope_angle`、`slope_direction`、`world_big_yaw`、`world_big_yaw_rate` 给出本帧底盘反解量；`solution->angle`、`velocity`、`target_window`、`control_targets` 均为关节系。
+- 大 yaw 的速度反馈使用相对地面的角速度 `base_yaw_rate + 大 yaw 关节角速度`；摩擦前馈、轴间耦合和阻尼增益调度按关节量。`solution->base_yaw`、`base_yaw_rate`、`base_yaw_acceleration`、`slope_angle`、`slope_direction`、`world_big_yaw`、`world_big_yaw_rate` 给出本帧底盘反解量；`solution->angle`、`velocity`、`target_window`、`control_targets` 均为关节系。
+- `RobotController`/`MpcController` 路径不执行控制权、数据时效、roll 回显、目标范围、温度、行程和力矩限幅等异常保护，持续发送解算力矩。目标范围与非有限值检查均已移除；roll 指令力矩始终为零。
 - 例如 pitch 输入 `[a,b,c]` 时，第一次解算的 `target_window` 为 `[a,b,c,c,…]`，5 ms 后为 `[(a+b)/2,(b+c)/2,c,c,…]`，再过 5 ms 为 `[b,c,c,c,…]`。
 
 `latest()` 返回按值复制的 `MpcSnapshot`。实际状态通过 `state` 判断，首次解算前 `solution` 为空。读取速度与控制频率无关。跨线程共享同一对象时，应在析构前结束调用方对它的访问。
@@ -140,10 +141,10 @@ if (data.feedback) {
 
 ## 现场启动和交还
 
-**调用 `mpc.start()` 会尝试接管实机，默认连接 `/bcl_serial_comm`。** 只能在机械锁、负载、运动净空、线缆和现场急停均已核实后使用。确认串口服务已运行，电控允许控制，小 yaw 和 pitch 处于电控保持模式，拍摄通道空闲。每个对象只启动一次，禁止与现场界面或其他控制器同时写入。启动后先检查 `latest().state`。`Starting` 表示正在检查设备，`Active` 且 `handover == Handover::InControl` 表示完成接管。接管后拍摄控制由本控制器负责，可通过 `set_capture_control()` 或 `RobotController::set()` 设置；停止或交还时恢复关闭。
+**调用 `mpc.start()` 会启动强制控制，默认连接 `/bcl_serial_comm`。** 只能在机械锁、负载、运动净空、线缆和现场急停均已核实后使用。控制器跳过控制权、数据时效、roll 回显、目标范围、温度、行程和力矩限幅等检查；电控切到手动控制、拍摄通道被占用、设备缺失或反馈异常时不退出控制循环，仍按最近状态持续尝试写入。强制模式不申请独占写入锁，可能与其他控制程序同时写入。启动后检查 `latest().state`；`Active` 且 `handover == Handover::InControl` 表示控制线程正在运行。拍摄控制可通过 `set_capture_control()` 或 `RobotController::set()` 设置；停止时发送关闭与交还指令。
 
-roll 已机械锁定，位置、速度和力矩指令始终为零，模式为纯力矩。首条指令成功发送后，四轴运动超限、头部俯仰和标定角差超限仅告警，控制器会继续施加受限力矩。若怀疑机械锁松动，请立即按现场急停流程处置。
+roll 已机械锁定，位置、速度和力矩指令始终为零，模式为纯力矩。roll 指令在强制控制模式下仍保持零；回读与模式异常不再阻止写入。若怀疑机械锁松动，请立即按现场急停流程处置。
 
-通信超时、控制权冲突、过温、编码器圈数异常、roll 模式或力矩异常会阻止写入。设备故障后进入 `ReadOnly`，保留故障说明 `message`，不自动接管。`Failed` 表示程序故障。`NotAcquired` 表示未接管。交还期间为 `Releasing`，交还结果通过 `handover` 读取。
+强制控制模式下，通信超时、控制权冲突、过温、编码器圈数异常、roll 模式或回读异常、力矩或温度超限、目标越界均不退出控制。反馈完全缺失时使用最近一次有效状态和最近一次电机反馈继续发送；仍无法取得有效反馈时使用零初值。`ReadOnly` 不再因上述异常进入；正常停止后为 `Stopped`。`Failed` 仅表示程序级故障。
 
 **正常停止前在闭环内回到接管附近并确认静止。** 高位交还可能导致快速回摆。调用 `auto final = mpc.stop()` 等待控制线程结束并检查 `final.handover`。`Confirmed` 表示服务器已发布交还指令并更新 MCU 反馈，仍需确认机械静止。`Unconfirmed` 表示交还未确认，设备可能仍在执行上一条指令，立即核实电控状态，禁止自动重试。析构也会请求停止。调用方需处理自身的正常退出和终止信号，在正常线程上下文调用 `stop()`。禁止用全轴纯力矩归零代替交还，pitch 需要支撑。

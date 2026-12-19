@@ -120,8 +120,9 @@ bool DeviceClient::read(DeviceSnapshot& snapshot) {
 bool DeviceClient::write_torque(const double torque[4], int allowed_warnings, MotorLimit& limit,
                                 TcrgDeviceWriteReview* review) {
     limit = {};
-    if (!has_info_) return false;
-    if (writer_fd_ < 0) {
+    if (review) *review = {};
+    if (!force_ && !has_info_) return false;
+    if (!force_ && writer_fd_ < 0) {
         writer_fd_ = ::shm_open(name_.c_str(), O_RDONLY | O_CLOEXEC, 0);
         if (writer_fd_ < 0 || ::flock(writer_fd_, LOCK_EX | LOCK_NB) != 0) {
             relinquish();
@@ -130,31 +131,41 @@ bool DeviceClient::write_torque(const double torque[4], int allowed_warnings, Mo
         acquired_at_ = seconds_now();
     }
     bcl::serial_comm::AllInfo latest{};
-    if (!client_.vis_get_all_info(latest)) return false;
-    if (!accepts(latest)) {
-        if (!sent_) relinquish();
+    const bool read_ok = client_.vis_get_all_info(latest);
+    if (!read_ok) {
+        if (!force_) return false;
+        latest = last_info_;
+    } else if (force_) {
+        last_info_ = latest;
+        has_info_ = true;
+    }
+    if (!force_) {
+        if (!accepts(latest)) {
+            if (!sent_) relinquish();
+            return false;
+        }
+        const auto& m = latest.mcu_data;
+        const auto& t = latest.server_info;
+        const double now = seconds_now();
+        if (!(now >= t.timestamp && now - t.last_mcu_receive_time <= .015 && now - t.last_imu_receive_time <= .015 &&
+              now - last_info_.server_info.last_mcu_receive_time <= .015 && now - last_info_.server_info.last_imu_receive_time <= .015 &&
+              t.timestamp >= t.last_mcu_receive_time && t.timestamp >= t.last_imu_receive_time &&
+              m.roll_torque == 0. &&
+              std::abs(torque[0]) <= 6.561 && torque[1] == 0. && std::abs(torque[2]) <= 2. && std::abs(torque[3]) <= 3.992)) return false;
+        limit = motor_limit(m.yaw_small_position, m.pitch_position,
+                            {m.yaw_big_velocity, m.yaw_small_velocity, m.pitch_velocity}, 8.,
+                            std::max({m.yaw_big_temperature, m.roll_temperature,
+                                      m.yaw_small_temperature, m.pitch_temperature}), m.roll_position, m.roll_velocity);
+        if (limit.blocks_write(allowed_warnings, sent_ != 0)) return false;
+        if (send(torque, false, latest)) {
+            if (review) *review = {limit.warnings, m.roll_position, m.roll_velocity};
+            return true;
+        }
+        // 通信故障优先，不能被同一帧的运动告警覆盖。
+        limit = {};
         return false;
     }
-    const auto& m = latest.mcu_data;
-    const auto& t = latest.server_info;
-    const double now = seconds_now();
-    if (!(now >= t.timestamp && now - t.last_mcu_receive_time <= .015 && now - t.last_imu_receive_time <= .015 &&
-          now - last_info_.server_info.last_mcu_receive_time <= .015 && now - last_info_.server_info.last_imu_receive_time <= .015 &&
-          t.timestamp >= t.last_mcu_receive_time && t.timestamp >= t.last_imu_receive_time &&
-          m.roll_torque == 0. &&
-          std::abs(torque[0]) <= 6.561 && torque[1] == 0. && std::abs(torque[2]) <= 2. && std::abs(torque[3]) <= 3.992)) return false;
-    limit = motor_limit(m.yaw_small_position, m.pitch_position,
-                        {m.yaw_big_velocity, m.yaw_small_velocity, m.pitch_velocity}, 8.,
-                        std::max({m.yaw_big_temperature, m.roll_temperature,
-                                  m.yaw_small_temperature, m.pitch_temperature}), m.roll_position, m.roll_velocity);
-    if (limit.blocks_write(allowed_warnings, sent_ != 0)) return false;
-    if (send(torque, false, latest)) {
-        if (review) *review = {limit.warnings, m.roll_position, m.roll_velocity};
-        return true;
-    }
-    // 通信故障优先，不能被同一帧的运动告警覆盖。
-    limit = {};
-    return false;
+    return send(torque, false, latest);
 }
 
 bool DeviceClient::release() {
@@ -163,8 +174,16 @@ bool DeviceClient::release() {
         return true;
     }
     bcl::serial_comm::AllInfo info{};
+    const bool read_ok = client_.vis_get_all_info(info);
+    if (force_) {
+        if (!read_ok) info = last_info_;
+        const double zero[4]{};
+        send(zero, true, info);
+        relinquish();
+        return true;
+    }
     bool confirmed = false;
-    if (client_.vis_get_all_info(info) && accepts(info)) {
+    if (read_ok && accepts(info)) {
         const double zero[4]{};
         const double begin = seconds_now();
         if (send(zero, true, info)) {
@@ -203,7 +222,7 @@ bool DeviceClient::send(const double torque[4], bool release, const bcl::serial_
     axes.roll_mode = bcl::com::mcu::AXIS_MODE_TORQUE_ONLY;
     axes.roll_target_position = 0.0f;
     axes.roll_target_velocity = 0.0f;
-    // 该车 roll 已机械锁定。启动、复位以及姿态滤波器状态均不得改变零力矩约束。
+    // roll 轴机械锁定，强制控制模式与正常运行路径都保持零力矩。
     axes.roll_torque = 0.0f;
     axes.yaw_small_mode = bcl::com::mcu::AXIS_MODE_TORQUE_ONLY;
     axes.yaw_small_target_position = 0.0f;

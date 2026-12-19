@@ -51,6 +51,7 @@ class MpcSession {
 public:
     TargetSequence targets;
     std::atomic<bool> running{false};
+    bool force_control = false;
     // 拍摄控制期望值；控制线程每拍读取，仅现场设备模式写入。
     std::atomic<bool> shutter_release{false};
     std::atomic<bool> lens_heater_enable{false};

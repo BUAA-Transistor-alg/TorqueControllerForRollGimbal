@@ -348,6 +348,9 @@ struct TcrgUiMpcWorker {
     uint64_t published_sequence = 0;
     bool owns_control = false;
     bool release_failed = false;
+    bool force_control = false;
+    TcrgDeviceObservation last_observation{};
+    TcrgMotorFeedback last_motor{};
     std::chrono::steady_clock::time_point input_until{};
     std::atomic<bool> running{false};
     std::atomic<bool> reset_requested{false};
@@ -653,14 +656,26 @@ void drain_preview_log(TcrgUiMpcWorker* worker) {
 
 void update_feedback(TcrgUiMpcWorker* worker, TcrgDeviceObservation& obs) {
     const int result = tcrg_device_ipc_update(worker->device, &obs);
-    if (result >= 2 && result <= 8) throw DeviceError(tcrg_device_ipc_last_error());
-    if (result) throw std::runtime_error(tcrg_device_ipc_last_error());
+    if (result) {
+        if (!worker->force_control) {
+            if (result >= 2 && result <= 8) throw DeviceError(tcrg_device_ipc_last_error());
+            throw std::runtime_error(tcrg_device_ipc_last_error());
+        }
+        obs = worker->last_observation;
+        return;
+    }
+    worker->last_observation = obs;
 }
 
 MotionLimits check_feedback(TcrgUiMpcWorker* worker, const TcrgDeviceObservation& obs,
                             TcrgMotorFeedback& motor) {
-    if (tcrg_device_ipc_motor_feedback(worker->device, &motor))
-        throw std::runtime_error(tcrg_device_ipc_last_error());
+    if (tcrg_device_ipc_motor_feedback(worker->device, &motor)) {
+        if (!worker->force_control) throw std::runtime_error(tcrg_device_ipc_last_error());
+        motor = worker->last_motor;
+    } else {
+        worker->last_motor = motor;
+    }
+    if (worker->force_control) return MotionLimits(worker->config, true);
     // 拍摄控制由本控制器接管后可以处于开启状态；其他写入方的抢占由 DeviceClient 的
     // 回显校验拒绝。接管前仍要求拍摄通道空闲。
     if (!motor.host_control || (!worker->owns_control && motor.capture_active))
@@ -691,14 +706,17 @@ void open_device(TcrgUiMpcWorker* worker, const char* name, double sample_timeou
 }
 
 void initialize_feedback(TcrgUiMpcWorker* worker, TcrgDeviceObservation& observation, TcrgMotorFeedback& feedback) {
-    if (worker->config.preview_control && tcrg_device_ipc_set_field_calibration(worker->device, 1))
+    if (tcrg_device_ipc_set_field_calibration(worker->device, 1) && !worker->force_control)
         throw std::runtime_error(tcrg_device_ipc_last_error());
     tcrg_device_ipc_reset(worker->device);
     update_feedback(worker, observation);
     // 取首帧的等效 roll 角作为模型与姿态估计的共同锁定角。
-    const double locked_angle = observation.angle[1];
-    if (!std::isfinite(locked_angle)) throw DeviceError("初始 roll 角无效");
-    if (tcrg_device_ipc_set_roll_lock(worker->device, locked_angle) != 0)
+    double locked_angle = observation.angle[1];
+    if (!std::isfinite(locked_angle)) {
+        if (!worker->force_control) throw DeviceError("初始 roll 角无效");
+        locked_angle = 0.0;
+    }
+    if (tcrg_device_ipc_set_roll_lock(worker->device, locked_angle) != 0 && !worker->force_control)
         throw std::runtime_error(tcrg_device_ipc_last_error());
     update_feedback(worker, observation);
     observation.angle[0] = wrap_big_yaw(observation.angle[0]);
@@ -706,7 +724,8 @@ void initialize_feedback(TcrgUiMpcWorker* worker, TcrgDeviceObservation& observa
     check_feedback(worker, observation, feedback);
 }
 
-MpcFeedback raw_feedback(const TcrgDevice* device) {
+std::optional<MpcFeedback> raw_feedback(const TcrgDevice* device) {
+    if (!tcrg_device_ipc_has_update(device)) return std::nullopt;
     return detail::make_feedback(tcrg::device::last_all_info(device));
 }
 
@@ -717,6 +736,11 @@ MotionRecord write_control(TcrgUiMpcWorker* worker, const double torque[4], Moti
     const int result = worker->config.no_exit_on_limit
         ? tcrg_device_ipc_write_torque_review_motion(worker->device, torque, &review)
         : tcrg_device_ipc_write_torque(worker->device, torque);
+    if (worker->force_control) {
+        worker->owns_control = true;
+        motion.record_write(review.warnings);
+        return {motion.flags, motor.angle[1], motor.velocity[1], review.roll_angle, review.roll_speed};
+    }
     if (result == TCRG_DEVICE_WRITE_LIMIT) throw LimitExceeded(tcrg_device_ipc_last_error());
     if (result == TCRG_DEVICE_WRITE_REJECTED) throw DeviceError(tcrg_device_ipc_last_error());
     if (result) throw std::runtime_error(tcrg_device_ipc_last_error());
@@ -780,30 +804,36 @@ void run_preview(TcrgUiMpcWorker* worker) {
         const double elapsed = timing.interval(now);
         const double wake_ms = std::chrono::duration<double, std::milli>(now - deadline).count();
         deadline += std::chrono::milliseconds(1000/kControlHz);
-        if (timing.overdue(now)) {
+        if (!worker->force_control && timing.overdue(now)) {
             char text[180];
             std::snprintf(text, sizeof(text), "控制更新间隔 %.3f ms 超过 15 ms，距预定时刻 %.3f ms",
                           elapsed*1000., wake_ms);
             throw DeviceError(text);
         }
-        if (log.failed.load()) throw std::runtime_error("写入预览轨迹日志失败");
+        if (!worker->force_control && log.failed.load()) throw std::runtime_error("写入预览轨迹日志失败");
         TcrgDeviceObservation obs{};
         update_feedback(worker, obs);
         TcrgMotorFeedback motor{};
         auto motion = check_feedback(worker, obs, motor);
         const double stamp = obs.server_time - obs.mcu_age;
         const double dt = stamp - last_time;
-        if (last_time > 0 && (dt < 0. || dt > .015)) throw DeviceError("电机时间戳异常");
+        if (!worker->force_control && last_time > 0 && (dt < 0. || dt > .015))
+            throw DeviceError("电机时间戳异常");
         const double imu_stamp = obs.server_time - obs.imu_age;
         const double imu_dt = imu_stamp - previous_frame;
-        if (previous_frame > 0. && (imu_dt < 0. || imu_dt > .015))
+        if (!worker->force_control && previous_frame > 0. && (imu_dt < 0. || imu_dt > .015))
             throw DeviceError("头部姿态时间戳异常");
-        if (previous_frame > 0. && imu_dt < .0005 && dt < .0005) {
+        if (!worker->force_control && previous_frame > 0. && imu_dt < .0005 && dt < .0005) {
             std::this_thread::sleep_until(deadline);
             continue;
         }
-        base_motion.update(obs.base_yaw, previous_server_time > 0. ? obs.server_time-previous_server_time : 0.,
-                           config.base_motion_time_constant);
+        const double base_dt = previous_server_time > 0. ? obs.server_time - previous_server_time : 0.;
+        if (worker->force_control) {
+            if (std::isfinite(obs.base_yaw) && std::isfinite(base_dt) && base_dt >= 0.)
+                base_motion.update(obs.base_yaw, base_dt, config.base_motion_time_constant);
+        } else {
+            base_motion.update(obs.base_yaw, base_dt, config.base_motion_time_constant);
+        }
         previous_server_time = obs.server_time;
         const double yaw_rate = base_motion.rate();
         const double yaw_acceleration = base_motion.acceleration();
@@ -825,11 +855,16 @@ void run_preview(TcrgUiMpcWorker* worker) {
                 }
                 velocity[j] = std::abs(motor.velocity[axis]) < .16 ? 0. : motor.velocity[axis];
             } else if (j == 2 && imu_dt > .0005) {
-                const double gyro = tcrg::device::joint_pitch_rate(
-                    motor.head_pitch, motor.head_pitch_rate, obs.slope_angle,
-                    obs.base_yaw + state.angle[0] - obs.slope_direction, motor.angle[2], q,
-                    yaw_rate + velocity[0], velocity[1]);
-                motion.check_speed(gyro, TCRG_UI_LIMIT_HEAD_RATE, "俯仰陀螺角速度超限");
+                double gyro = 0.;
+                if (worker->force_control) {
+                    gyro = (q - previous_pitch) / imu_dt;
+                } else {
+                    gyro = tcrg::device::joint_pitch_rate(
+                        motor.head_pitch, motor.head_pitch_rate, obs.slope_angle,
+                        obs.base_yaw + state.angle[0] - obs.slope_direction, motor.angle[2], q,
+                        yaw_rate + velocity[0], velocity[1]);
+                    motion.check_speed(gyro, TCRG_UI_LIMIT_HEAD_RATE, "俯仰陀螺角速度超限");
+                }
                 // 陀螺给出快速变化，姿态差分约束低频偏差，两者使用同一 IMU 时刻。
                 const double rate = .8*gyro + .2*(q-previous_pitch)/imu_dt;
                 velocity[j] += (1. - std::exp(-imu_dt / .0028)) * (rate - velocity[j]);
@@ -846,7 +881,8 @@ void run_preview(TcrgUiMpcWorker* worker) {
                 velocity[j] += .65 * (speed - velocity[j]);
             }
             constexpr const char* reason[]{"大 yaw 角速度超限", "小 yaw 角速度超限", "pitch 角速度超限"};
-            motion.check_speed(velocity[j], TCRG_UI_LIMIT_JOINT_SPEED, reason[j]);
+            if (!worker->force_control)
+                motion.check_speed(velocity[j], TCRG_UI_LIMIT_JOINT_SPEED, reason[j]);
             state.angle[j] = last[j] = obs.angle[axis] = q;
             state.velocity[j] = obs.velocity[axis] = velocity[j];
             applied[j] = obs.torque[axis];
@@ -891,18 +927,19 @@ void run_preview(TcrgUiMpcWorker* worker) {
         const auto pitch = tcrg::device::calibrated_pitch(encoder[1], encoder[2], motor.velocity[2], motor.velocity[3]);
         const tcrg::control::MotorState measured{encoder, {motor.velocity[0], motor.velocity[2], motor.velocity[3]},
             pitch.angle, pitch.velocity};
-        motion.check_pitch(state.angle[2], pitch.angle);
+        if (!worker->force_control) motion.check_pitch(state.angle[2], pitch.angle);
         const Axes u = servo.command(scene, state, targets, extra, rolling, &measured);
         const double torque[4]{u[0], 0., u[1], u[2]};
         const auto before_write = Clock::now();
-        if (timing.request_overdue(before_write))
+        if (!worker->force_control && timing.request_overdue(before_write))
             throw DeviceError("两次力矩发送请求的间隔超过 15 ms");
         if (!running.load()) break;
         if (worker->session) {
             if (tcrg_device_ipc_set_capture_control(
                     worker->device,
                     worker->session->shutter_release.load(std::memory_order_relaxed) ? 1 : 0,
-                    worker->session->lens_heater_enable.load(std::memory_order_relaxed) ? 1 : 0) != 0)
+                    worker->session->lens_heater_enable.load(std::memory_order_relaxed) ? 1 : 0) != 0 &&
+                !worker->force_control)
                 throw DeviceError(tcrg_device_ipc_last_error());
         }
         const auto record = write_control(worker, torque, motion, motor);
@@ -1426,6 +1463,7 @@ void run_device(MpcSession& session, const std::string& name) {
     std::unique_ptr<TcrgUiMpcWorker, decltype(&tcrg_ui_mpc_worker_destroy)> worker(
         new TcrgUiMpcWorker(), tcrg_ui_mpc_worker_destroy);
     worker->session = &session;
+    session.force_control = true;
     worker->model = field_model();
     auto& config = worker->config;
     config.preview_control = 1;
@@ -1438,7 +1476,15 @@ void run_device(MpcSession& session, const std::string& name) {
     std::copy_n(field_limits.lower.begin(), 3, config.target_lower);
     std::copy_n(field_limits.upper.begin(), 3, config.target_upper);
     std::copy_n(field_limits.torque.begin(), 3, config.torque_limit);
+    worker->force_control = true;
+    // RobotController 路径不使用目标范围、行程与力矩限幅；持续发送计算得到的力矩。
+    for (int index = 0; index < 3; ++index) {
+        config.target_lower[index] = -1.e6;
+        config.target_upper[index] = 1.e6;
+        config.torque_limit[index] = 1.e6;
+    }
     open_device(worker.get(), name.c_str(), .05);
+    tcrg_device_ipc_set_force_control(worker->device, 1);
     control_loop(worker.get());
 
     const auto handover = worker->release_failed ? Handover::Unconfirmed :

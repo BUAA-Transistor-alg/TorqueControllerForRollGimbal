@@ -75,14 +75,15 @@ public:
     MpcController(const MpcController&) = delete;
     MpcController& operator=(const MpcController&) = delete;
 
-    // start 会请求实机控制权。初始检查和控制均在独立线程内进行。
+    // start 启动强制控制线程。不检查控制权、数据时效、roll 回显、温度、行程和力矩限幅；
+    // 设备缺失或反馈异常时保持运行并继续尝试写入，roll 指令力矩始终为零。
     void start(std::string device = "/bcl_serial_comm");
     void start_simulation(Axes initial = {});  // 三轴前向动力学，不访问设备；底盘静止，base_yaw 为零
 
     // 每行一个大 yaw 世界系方位角与本车小 yaw、pitch 关节角（rad），点间隔 10 ms。
-    // 大 yaw 目标按 psi_b = base_yaw + 大 yaw 关节角换算为关节目标，可传任意有限值；
-    // 小 yaw、pitch 仍为关节角。下次取目标时从首点开始。
-    // 可在启动前提交。成功返回新序号，停止接收时返回 0，非法参数抛出 invalid_argument。
+    // 大 yaw 目标按 psi_b = base_yaw + 大 yaw 关节角换算为关节目标；三轴均可传任意值。
+    // 下次取目标时从首点开始。可在启动前提交。成功返回新序号，停止接收时返回 0，
+    // 空序列抛出 invalid_argument。
     std::uint64_t set_targets(std::vector<Axes> points);
     // 每轴至少一个点。较短的轴独立保持末点。
     std::uint64_t set_targets(const std::vector<double>& big_yaw,
@@ -90,7 +91,7 @@ public:
                               const std::vector<double>& pitch);
 
     // 拍摄控制输入：快门释放与镜头加热。字段含义见 RobotController.h。
-    // 首次成功写入前拍摄通道必须空闲；接管后从下一次力矩写入开始生效，停止或交还时恢复关闭。
+    // 拍摄通道是否空闲不再阻止接管；接管后从下一次力矩写入开始生效，停止时恢复关闭。
     // 仿真中只保存期望值，不访问设备。
     void set_capture_control(bool shutter_release, bool lens_heater_enable);
 

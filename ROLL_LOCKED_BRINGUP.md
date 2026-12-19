@@ -4,6 +4,8 @@
 
 本流程适用于 roll 已机械锁定、使用本车标定参数的云台。上位机控制大 yaw、小 yaw、pitch，关节观测仍按大 yaw、roll、小 yaw、pitch 排列。**roll 的保持依靠机械锁。IPC 始终将 roll 设为 `AXIS_MODE_TORQUE_ONLY`，指令为 0 N·m。** 零力矩指令不表示电机失能。
 
+**本文件的启动检查、控制权、数据时效、温度、行程、roll 回显和力矩限幅等保护适用于界面 `--device --mode mpc` 路径。`RobotController`/`MpcController` 使用强制控制，跳过上述保护并持续尝试写入；roll 指令仍保持 0 N·m。**
+
 - 确认机械锁、负载安装、运动空间和现场急停路径。机械锁松动、原始读数异常或设备与标定不匹配时停止操作。
 - 参照[项目构建说明](<README.md>)完成同一版本的 Python 绑定、动态库和 `gimbal_control_service` 的部署。确认 [默认模型](<data/roll_locked_model_real.npz>) 可读、日志目录可写。[界面](<python/visualization/ui.py>)会自动创建控制服务进程。
 - 确认 `bcl_serial_comm_server` 正在发布 `/bcl_serial_comm`。电控必须允许上位机控制，快门与镜头加热通道须空闲。开始写入前，小 yaw、pitch 应处于电控内环模式，大 yaw、roll 处于纯力矩零输出模式。

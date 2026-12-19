@@ -32,11 +32,11 @@ cmake --build build/mpc-example --parallel 4
 build/mpc-example/mpc_example
 ```
 
-**`start()` 会尝试接管实机并启用大扰动测试行为。** `start_simulation()` 仅运行离线仿真。实机接管和 `stop()` 交还前，务必阅读[现场部署与保护条件](<ROLL_LOCKED_BRINGUP.md#L44-L70>)。roll 已机械锁定，始终为纯力矩零输出。
+**`start()` 启动强制控制并持续写入实机。** 不执行控制权、数据时效、roll 回显、目标范围、温度、行程和力矩限幅等异常保护，也不申请独占写入锁；设备缺失或反馈异常时保持运行。`start_simulation()` 仅运行离线仿真。实机操作前务必阅读[现场部署与保护条件](<ROLL_LOCKED_BRINGUP.md#L44-L70>)。roll 已机械锁定，指令力矩始终为零。
 
 [三轴联动示例](<examples/mpc_controller/rotation.cpp>)通过 `MpcController` 直接控制实机，使用[连续角轨迹](<examples/mpc_controller/rotation.hpp>)计算每个目标点。`build/mpc_rotation --simulate` 可离线验证同一段运动。
 
-**以下命令会接管实机。** 确认机械锁、线缆余量、运动净空和急停值守，关闭其他写入方。大 yaw 以 1 rad/s 持续正转 10 s 后反向回程，小 yaw 目标为 `std::remainder(-x, 1.2)`，`x` 为大 yaw 累计目标角。pitch 以 0.5 Hz 做正弦运动。按 `Ctrl+C` 请求提前回程。
+**以下命令会接管实机。** 确认机械锁、线缆余量、运动净空和急停值守；强制控制不申请写入锁，务必关闭其他控制程序。大 yaw 世界系方位角以 1 rad/s 持续正转 10 s 后反向回程，小 yaw 目标为 `std::remainder(-x, 1.2)`，`x` 为大 yaw 累计世界系目标角。pitch 以 0.5 Hz 做正弦运动。按 `Ctrl+C` 请求提前回程。
 
 ```bash
 build/mpc_rotation --device --seconds 10 --pitch-hz 0.5 --pitch-amplitude 0.20
@@ -46,7 +46,7 @@ build/mpc_rotation --device --seconds 10 --pitch-hz 0.5 --pitch-amplitude 0.20
 
 ## 现场设备
 
-先核对[现场部署与保护条件](<ROLL_LOCKED_BRINGUP.md>)。确认机械锁可靠、设备与本车标定匹配、运动范围内无人或障碍物，且 `bcl_serial_comm_server` 正在发布 `/bcl_serial_comm`。读取允许并发，控制只允许一个写入方。
+先核对[现场部署与保护条件](<ROLL_LOCKED_BRINGUP.md>)。确认机械锁可靠、设备与本车标定匹配、运动范围内无人或障碍物，且 `bcl_serial_comm_server` 正在发布 `/bcl_serial_comm`。读取允许并发；界面控制只允许一个写入方，`RobotController`/`MpcController` 强制控制不申请写入锁，可能与其他写入方同时写入。
 
 ### 只读查看
 
