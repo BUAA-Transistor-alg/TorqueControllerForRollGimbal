@@ -158,6 +158,7 @@ if(GIMBAL_DYNAMICS_BUILD_DEVICE_IPC)
 
     add_library(gimbal_control SHARED
         src/gimbal_control/mpc_controller.cpp
+        src/RobotController.cpp
         src/gimbal_control/ui_mpc_worker.cpp
         src/gimbal_control/preview_servo.cpp
         src/gimbal_control/pitch_controller.cpp)
@@ -173,8 +174,10 @@ if(GIMBAL_DYNAMICS_BUILD_DEVICE_IPC)
     # 独立使用时，主程序只链接控制库，随包部署的依赖从控制库所在目录加载。
     install(TARGETS gimbal_control device_ipc_c gimbal_dynamics_c
             EXPORT GimbalControlTargets LIBRARY DESTINATION lib)
-    install(FILES include/gimbal_control/mpc_controller.hpp include/gimbal_control/trajectory.hpp
-                  include/gimbal_control/limit_flags.h DESTINATION include/gimbal_control)
+    install(FILES include/RobotController.h DESTINATION include)
+    install(FILES include/gimbal_control/mpc_controller.hpp
+                  include/gimbal_control/trajectory.hpp include/gimbal_control/limit_flags.h
+            DESTINATION include/gimbal_control)
     install(FILES "${BIRDCAM_LINK_IPC_CLIENT_DIR}/include/serial_comm/SerialCommTypes.hpp"
                   "${BIRDCAM_LINK_IPC_CLIENT_DIR}/include/serial_comm/SerialCommProtocol.hpp"
             DESTINATION include/serial_comm)
@@ -212,6 +215,12 @@ if(GIMBAL_DYNAMICS_BUILD_DEVICE_IPC)
         target_compile_options(mpc_controller_check PRIVATE -Wall -Wextra)
         add_test(NAME mpc_controller_check COMMAND mpc_controller_check)
         set_tests_properties(mpc_controller_check PROPERTIES TIMEOUT 15)
+
+        add_executable(robot_controller_check tests/robot_controller_check.cpp)
+        target_link_libraries(robot_controller_check PRIVATE gimbal_control Threads::Threads)
+        target_compile_options(robot_controller_check PRIVATE -Wall -Wextra)
+        add_test(NAME robot_controller_check COMMAND robot_controller_check)
+        set_tests_properties(robot_controller_check PROPERTIES TIMEOUT 15)
 
         add_executable(preview_servo_check tests/preview_servo_check.cpp)
         target_link_libraries(preview_servo_check PRIVATE gimbal_control gimbal_dynamics_c)

@@ -15,6 +15,7 @@ v34 现场试验结束后已交还电控。v34 结束时的只读检查为模式
 - [序列与发布](<src/gimbal_control/mpc_controller.cpp>)支持启动前提交，`set_targets()` 整体替换三轴绝对角序列。每次有效解算前进 5 ms，10 ms 的输入点之间线性插值，首个半步使用首点。各轴独立复制末点。`latest()` 同时提供本帧的原始反馈、40 个控制目标和 20 组同时刻目标与预测，`frequency_hz` 取最近至多 200 个解算间隔。使用 `sequence_id` 判断是否已执行最新提交。
 - [完整反馈](<include/gimbal_control/mpc_controller.hpp#L15-L32>)通过 `feedback->all_info` 按值保存 `vis_get_all_info()` 的六组数据，原有 `mcu`、`imu` 字段来自同一次采样。发送前复核不会覆盖控制采样。升级时应同时更新头文件、共享库并重新编译调用程序。
 - [实机入口](<src/gimbal_control/ui_mpc_worker.cpp#L1410-L1453>)使用本车内置模型和 CAD 惯量。[参数校验](<tests/mpc_field_parameters_check.py>)将其与界面配置和模型逐项比较。接管与交还通过 `handover` 区分。`ReadOnly` 保留最后一次解算和原时间戳，仅刷新传感器，禁止自动接管。正常停止前先在闭环内返回接管附近并确认静止，调用 `stop()` 后检查交还结果。
+- [对外统一接口](<include/RobotController.h>)为 `RobotController`，在 MpcController 上增加拍摄控制输入（`CaptureControl`）和按 MCU、IMU、MPC 分组的状态读取。接管前拍摄通道必须空闲；接管后由控制器写入拍摄控制，停止或交还时恢复关闭。接口输入与字段说明写在头文件开头。仅经过离线仿真校验，本次没有接管设备。
 
 [三轴联动示例](<examples/mpc_controller/rotation.cpp>)使用[连续目标角](<examples/mpc_controller/rotation.hpp>)计算小 yaw 的余数和 pitch 正弦。`--simulate` 运行三轴动力学，`--device` 会接管实机。默认 1 rad/s 正向旋转 10 s，保留圈数反向回程。只有确认设备可无限同向旋转时才能使用 `--continuous`，此模式按最近等效朝向回程。定时结束或 `Ctrl+C` 请求回程后检查三轴位置和速度，再调用 `stop()` 核实交还状态。示例仅经过离线验证。
 

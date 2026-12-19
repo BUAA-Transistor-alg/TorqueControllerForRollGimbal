@@ -269,6 +269,11 @@ std::uint64_t MpcController::set_targets(const std::vector<double>& big_yaw,
     return set_targets(std::move(points));
 }
 
+void MpcController::set_capture_control(bool shutter_release, bool lens_heater_enable) {
+    session_->shutter_release.store(shutter_release, std::memory_order_relaxed);
+    session_->lens_heater_enable.store(lens_heater_enable, std::memory_order_relaxed);
+}
+
 MpcSnapshot MpcController::latest() const { return session_->latest(); }
 MpcSnapshot MpcController::stop() {
     session_->stop();

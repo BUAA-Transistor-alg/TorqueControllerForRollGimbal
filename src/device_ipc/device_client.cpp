@@ -32,6 +32,15 @@ bool released(const bcl::serial_comm::AxisControlData& a) {
            a.yaw_small_mode == AXIS_MODE_TORQUE_PLUS_PID &&
            a.yaw_big_torque == 0. && a.yaw_small_torque == 0. && a.pitch_torque == 0.;
 }
+
+bool capture_off(const bcl::serial_comm::CaptureControlData& c) {
+    return c.shutter_release == 0 && c.lens_heater_enable == 0;
+}
+
+bool same_capture(const bcl::serial_comm::CaptureControlData& a,
+                  const bcl::serial_comm::CaptureControlData& b) {
+    return a.shutter_release == b.shutter_release && a.lens_heater_enable == b.lens_heater_enable;
+}
 }  // namespace
 
 DeviceClient::DeviceClient(const std::string& shm_name) : name_(shm_name), client_(shm_name) {}
@@ -44,6 +53,13 @@ void DeviceClient::relinquish() {
     if (writer_fd_ >= 0) ::close(writer_fd_);
     writer_fd_ = -1;
     sent_ = 0;
+    shutter_release_.store(false, std::memory_order_relaxed);
+    lens_heater_enable_.store(false, std::memory_order_relaxed);
+}
+
+void DeviceClient::set_capture_control(bool shutter_release, bool lens_heater_enable) {
+    shutter_release_.store(shutter_release, std::memory_order_relaxed);
+    lens_heater_enable_.store(lens_heater_enable, std::memory_order_relaxed);
 }
 
 bool DeviceClient::accepts(const bcl::serial_comm::AllInfo& info) const {
@@ -51,16 +67,16 @@ bool DeviceClient::accepts(const bcl::serial_comm::AllInfo& info) const {
     const auto& a = info.send_data.axes;
     const double last = info.server_info.last_vision_write_time;
     const double age = info.server_info.timestamp - last;
-    if (info.mcu_data.gimbal_controllable != 2 || c.shutter_release || c.lens_heater_enable ||
+    if (info.mcu_data.gimbal_controllable != 2 ||
         !std::isfinite(age) || age < 0. || !neutral_targets(a)) return false;
-    if (!sent_) return released(a) && (last == 0. || age >= 1.);
+    if (!sent_) return released(a) && capture_off(c) && (last == 0. || age >= 1.);
     // 请求异步入队，首条指令在服务端公布前仍会读到空闲快照。
-    if (last < acquired_at_) return released(a) && info.server_info.timestamp - acquired_at_ < .015;
+    if (last < acquired_at_) return released(a) && capture_off(c) && info.server_info.timestamp - acquired_at_ < .015;
     if (a.yaw_small_mode != AXIS_MODE_TORQUE_ONLY || a.pitch_mode != AXIS_MODE_TORQUE_ONLY) return false;
     for (unsigned int i = 0; i < std::min<unsigned int>(sent_, history_.size()); ++i) {
         const auto& h = history_[i];
         if (a.yaw_big_torque == h.yaw_big_torque && a.yaw_small_torque == h.yaw_small_torque &&
-            a.pitch_torque == h.pitch_torque) return true;
+            a.pitch_torque == h.pitch_torque && same_capture(c, capture_history_[i])) return true;
     }
     return false;
 }
@@ -156,7 +172,8 @@ bool DeviceClient::release() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
                 if (client_.vis_get_all_info(info) && info.server_info.last_vision_write_time >= begin &&
                     info.server_info.last_mcu_receive_time > info.server_info.last_vision_write_time &&
-                    released(info.send_data.axes) && info.mcu_data.roll_torque == 0.) {
+                    released(info.send_data.axes) && capture_off(info.send_data.capture_control) &&
+                    info.mcu_data.roll_torque == 0.) {
                     confirmed = true;
                     break;
                 }
@@ -169,7 +186,13 @@ bool DeviceClient::release() {
 
 bool DeviceClient::send(const double torque[4], bool release, const bcl::serial_comm::AllInfo& latest) {
     bcl::serial_comm::VisWrite write{};
-    write.serial.capture_control = latest.send_data.capture_control;
+    // 接管后的首条指令保持拍摄通道关闭；之后按控制器期望值发送，交还时关闭。
+    bcl::serial_comm::CaptureControlData capture{};
+    if (!release && sent_ != 0) {
+        capture.shutter_release = shutter_release_.load(std::memory_order_relaxed) ? 1 : 0;
+        capture.lens_heater_enable = lens_heater_enable_.load(std::memory_order_relaxed) ? 1 : 0;
+    }
+    write.serial.capture_control = capture;
     write.vision_to_nav = latest.vis_to_nav;
 
     bcl::serial_comm::AxisControlData& axes = write.serial.axes;
@@ -196,7 +219,9 @@ bool DeviceClient::send(const double torque[4], bool release, const bcl::serial_
     }
     if (!client_.vis_write(write)) return false;
     if (!release) {
-        history_[sent_ % history_.size()] = axes;
+        const auto slot = sent_ % history_.size();
+        history_[slot] = axes;
+        capture_history_[slot] = capture;
         ++sent_;
     }
     return true;

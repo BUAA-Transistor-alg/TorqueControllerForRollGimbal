@@ -5,6 +5,7 @@
 // 本头文件依赖 BirdCamLink 的公开头文件，属于库内部实现。
 
 #include <array>
+#include <atomic>
 #include <string>
 
 #include "SerialCommClient.hpp"
@@ -40,6 +41,9 @@ public:
     // 只读句柄不会占用写入权。首次发送前取得独占锁，退出时恢复电控内环。
     bool write_torque(const double torque[4], int allowed_warnings, MotorLimit& limit, TcrgDeviceWriteReview* review);
     bool release();
+    // 设置拍摄控制期望值。首次成功写入固定发送关闭值，之后从下一次写入开始生效；
+    // 交还时发送关闭值并清除期望值。
+    void set_capture_control(bool shutter_release, bool lens_heater_enable);
     const bcl::serial_comm::AllInfo& feedback() const { return last_info_; }
 
 private:
@@ -50,7 +54,10 @@ private:
     int writer_fd_ = -1;
     double acquired_at_ = 0.;
     std::array<bcl::serial_comm::AxisControlData, 4> history_{};
+    std::array<bcl::serial_comm::CaptureControlData, 4> capture_history_{};
     unsigned int sent_ = 0;
+    std::atomic<bool> shutter_release_{false};
+    std::atomic<bool> lens_heater_enable_{false};
     bcl::serial_comm::SerialCommClient client_;
     bcl::serial_comm::AllInfo last_info_{};
     bool has_info_ = false;

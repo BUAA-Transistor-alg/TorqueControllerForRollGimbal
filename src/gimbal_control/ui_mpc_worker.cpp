@@ -661,7 +661,9 @@ MotionLimits check_feedback(TcrgUiMpcWorker* worker, const TcrgDeviceObservation
                             TcrgMotorFeedback& motor) {
     if (tcrg_device_ipc_motor_feedback(worker->device, &motor))
         throw std::runtime_error(tcrg_device_ipc_last_error());
-    if (!motor.host_control || motor.capture_active)
+    // 拍摄控制由本控制器接管后可以处于开启状态；其他写入方的抢占由 DeviceClient 的
+    // 回显校验拒绝。接管前仍要求拍摄通道空闲。
+    if (!motor.host_control || (!worker->owns_control && motor.capture_active))
         throw DeviceError("云台控制权已切换或拍摄通道正在使用");
     if (!worker->owns_control && motor.last_write_time > 0. && obs.server_time - motor.last_write_time < 1.)
         throw DeviceError("检测到其他云台写入，请求未接管");
@@ -894,6 +896,13 @@ void run_preview(TcrgUiMpcWorker* worker) {
         if (timing.request_overdue(before_write))
             throw DeviceError("两次力矩发送请求的间隔超过 15 ms");
         if (!running.load()) break;
+        if (worker->session) {
+            if (tcrg_device_ipc_set_capture_control(
+                    worker->device,
+                    worker->session->shutter_release.load(std::memory_order_relaxed) ? 1 : 0,
+                    worker->session->lens_heater_enable.load(std::memory_order_relaxed) ? 1 : 0) != 0)
+                throw DeviceError(tcrg_device_ipc_last_error());
+        }
         const auto record = write_control(worker, torque, motion, motor);
         timing.sent(now, before_write);
         const auto sent = Clock::now();

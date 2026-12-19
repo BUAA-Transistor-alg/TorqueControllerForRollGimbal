@@ -96,6 +96,25 @@ if (data.state == MpcState::Active && data.solution && data.solution->sequence_i
 
 仿真只提供动力学状态与解算数据，`simulated` 为真，`feedback` 为空。模型未包含现场冲击、机械碰撞和通信延迟变化。实机只读期间传感器继续更新，失联时 `feedback` 为空。最后一次完整预测仍可读取，使用 `state` 和时间戳判断时效。
 
+## 其他控制量与 RobotController 接口
+
+对外统一接口为 `tcrg::control::RobotController`（头文件 `RobotController.h`）。它封装 MpcController，保留相同的启动、目标序列、`latest()` 与 `stop()` 语义，并补充其他控制量输入和按来源分组的 `getState()`。字段含义见 `RobotController.h` 开头。
+
+```cpp
+#include <RobotController.h>
+
+using namespace tcrg::control;
+RobotController rc;
+rc.start_simulation({0., 0., -.12});
+rc.set({0., 0., -.12}, CaptureControl{false, false});
+auto state = rc.getState();
+const auto& mcu = state.mcu;
+const auto& imu = state.imu;
+const auto& mpc = state.mpc;
+```
+
+`set_capture_control()` 只改变拍摄控制，不替换目标序列。首次成功写入前拍摄通道必须空闲；接管后按新的期望值从下一次力矩写入开始生效，停止或交还时恢复关闭。仿真模式只记录期望值。输入与字段说明见 `RobotController.h` 开头。
+
 ## 读取完整串口服务快照
 
 `all_info` 直接使用 BirdCamLink 的类型。部署时请一并更新包内头文件和共享库，并重新编译调用程序。以下代码可放在已有的实机读取循环中。
@@ -117,7 +136,7 @@ if (data.feedback) {
 
 ## 现场启动和交还
 
-**调用 `mpc.start()` 会尝试接管实机，默认连接 `/bcl_serial_comm`。** 只能在机械锁、负载、运动净空、线缆和现场急停均已核实后使用。确认串口服务已运行，电控允许控制，小 yaw 和 pitch 处于电控保持模式，拍摄通道空闲。每个对象只启动一次，禁止与现场界面或其他控制器同时写入。启动后先检查 `latest().state`。`Starting` 表示正在检查设备，`Active` 且 `handover == Handover::InControl` 表示完成接管。
+**调用 `mpc.start()` 会尝试接管实机，默认连接 `/bcl_serial_comm`。** 只能在机械锁、负载、运动净空、线缆和现场急停均已核实后使用。确认串口服务已运行，电控允许控制，小 yaw 和 pitch 处于电控保持模式，拍摄通道空闲。每个对象只启动一次，禁止与现场界面或其他控制器同时写入。启动后先检查 `latest().state`。`Starting` 表示正在检查设备，`Active` 且 `handover == Handover::InControl` 表示完成接管。接管后拍摄控制由本控制器负责，可通过 `set_capture_control()` 或 `RobotController::set()` 设置；停止或交还时恢复关闭。
 
 roll 已机械锁定，位置、速度和力矩指令始终为零，模式为纯力矩。首条指令成功发送后，四轴运动超限、头部俯仰和标定角差超限仅告警，控制器会继续施加受限力矩。若怀疑机械锁松动，请立即按现场急停流程处置。
 

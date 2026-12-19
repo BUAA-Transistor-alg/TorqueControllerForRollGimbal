@@ -80,6 +80,11 @@ public:
                               const std::vector<double>& small_yaw,
                               const std::vector<double>& pitch);
 
+    // 拍摄控制输入：快门释放与镜头加热。字段含义见 RobotController.h。
+    // 首次成功写入前拍摄通道必须空闲；接管后从下一次力矩写入开始生效，停止或交还时恢复关闭。
+    // 仿真中只保存期望值，不访问设备。
+    void set_capture_control(bool shutter_release, bool lens_heater_enable);
+
     MpcSnapshot latest() const;  // 立即复制最近一次发布的数据
     MpcSnapshot stop();          // 请求交还并等待线程结束，可重复调用
 

@@ -85,6 +85,10 @@ int tcrg_device_ipc_release(TcrgDevice* device);
 // 读取一帧观测并反解；服务端未就绪、数据超时或包含非有限值时返回非 0
 int tcrg_device_ipc_update(TcrgDevice* device, TcrgDeviceObservation* observation);
 
+// 设置拍摄控制期望值。首次成功写入前固定发送关闭值，接管后从下一次力矩写入开始生效，
+// 交还时恢复关闭。返回 0 表示成功，1 表示参数错误。字段含义见 RobotController.h。
+int tcrg_device_ipc_set_capture_control(TcrgDevice* device, int shutter_release, int lens_heater_enable);
+
 // 设备未接受写入或反馈超限。参数错误和无效的计算力矩分别返回 1、2。
 enum { TCRG_DEVICE_WRITE_REJECTED = 3, TCRG_DEVICE_WRITE_LIMIT = 4 };
 

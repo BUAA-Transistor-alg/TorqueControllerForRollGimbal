@@ -176,6 +176,18 @@ bool check_solver_configuration() {
         printf("[失败] 空句柄的关闭 roll 固定接口没有返回参数错误\n");
         ok = false;
     }
+    if (tcrg_device_ipc_set_capture_control(device, 1, 0) != 0 ||
+        tcrg_device_ipc_set_capture_control(device, 0, 1) != 0 ||
+        tcrg_device_ipc_set_capture_control(device, 0, 0) != 0) {
+        printf("[失败] 合法的拍摄控制输入被拒绝：%s\n", tcrg_device_ipc_last_error());
+        ok = false;
+    }
+    if (tcrg_device_ipc_set_capture_control(device, 2, 0) != 1 ||
+        tcrg_device_ipc_set_capture_control(device, 0, -1) != 1 ||
+        tcrg_device_ipc_set_capture_control(nullptr, 0, 0) != 1) {
+        printf("[失败] 非法拍摄控制输入或空句柄没有被拒绝\n");
+        ok = false;
+    }
     tcrg_device_ipc_destroy(device);
     return ok;
 }

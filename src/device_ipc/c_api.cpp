@@ -253,6 +253,16 @@ int tcrg_device_ipc_imu_feedback(const TcrgDevice* device, TcrgImuFeedback* feed
     return 0;
 }
 
+int tcrg_device_ipc_set_capture_control(TcrgDevice* device, int shutter_release, int lens_heater_enable) {
+    if (!device || (shutter_release != 0 && shutter_release != 1) ||
+        (lens_heater_enable != 0 && lens_heater_enable != 1)) {
+        set_error("无效的拍摄控制参数或设备句柄");
+        return 1;
+    }
+    device->client.set_capture_control(shutter_release != 0, lens_heater_enable != 0);
+    return 0;
+}
+
 int tcrg_device_ipc_release(TcrgDevice* device) {
     if (!device || !device->client.release()) {
         set_error("交还电控内环未确认或控制权已切换");
