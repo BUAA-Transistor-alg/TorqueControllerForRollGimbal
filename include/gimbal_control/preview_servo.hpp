@@ -21,9 +21,6 @@ struct Scene {
     double roll;
     TcrgTerrain terrain;
     TcrgBaseState base;
-    // true 表示大 yaw 目标窗口已经按世界系方位角换算为关节目标；
-    // false 表示目标窗口本身就是关节目标（界面旧路径）。
-    bool world_big_yaw_target = false;
 };
 
 // 由连续的底盘角度计算带低通滤波的导数，避免关节测速噪声直接进入前馈。

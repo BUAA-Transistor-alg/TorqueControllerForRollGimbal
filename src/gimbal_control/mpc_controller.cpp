@@ -217,7 +217,7 @@ void MpcSession::stop() {
 void MpcSession::simulate(const Axes& initial) {
     std::unique_ptr<TcrgContext, decltype(&tcrg_context_destroy)> context(tcrg_context_create(1), tcrg_context_destroy);
     if (!context) throw std::runtime_error(tcrg_last_error());
-    const Scene scene{context.get(), &field_model(), device::kCalibratedRoll, {}, {}, true};
+    const Scene scene{context.get(), &field_model(), device::kCalibratedRoll, {}, {}};
     TcrgRollLockedState state{};
     std::copy(initial.begin(), initial.end(), state.angle);
     Axes applied{}, zero{};
