@@ -409,8 +409,8 @@ Axes PreviewServo::command(const Scene& scene, const TcrgRollLockedState& state,
             const double speed = (targets[5][j] - targets[1][j]) / .02;
             const double second = targets[5][j] - 2.*targets[3][j] + targets[1][j];
             if (std::abs(speed) <= max_velocity[j] && std::abs(second) <= 1.5e-4*amax) {
-                // 大范围连续偏航在 1 rad/s 以上仍需按目标速度补偿制动曲线。
-                const double s = bounded(speed, j == 0 ? 1.75 : 1.);
+                // 大范围连续偏航在 1 rad/s 以上仍需按目标速度补偿制动曲线；大 yaw 速度截断上限为 10 rad/s。
+                const double s = bounded(speed, j == 0 ? 10. : 1.);
                 const double z = .25*w*std::abs(s)/(1.44*amax);
                 delta += (2.*s/w) * (std::hypot(1., z) + z - 1.);
                 // 高速跟随时制动曲线的斜率很小。按逆函数导数修正起步形成的欠程，
