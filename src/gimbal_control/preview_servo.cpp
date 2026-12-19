@@ -8,7 +8,7 @@ namespace tcrg::control {
 namespace {
 constexpr double kTurn = 6.2831853071795864769;
 constexpr Axes kp{20., 5., 13.5};
-constexpr Axes kd{1.72, .21, .45};
+constexpr Axes kd{2.5, .21, .45};
 constexpr Axes ki{38., 12., 30.};
 constexpr Axes inertia_ratio{.76, .66, .88};
 constexpr Axes sliding{.18, .015, .151};
