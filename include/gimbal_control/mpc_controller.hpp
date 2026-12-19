@@ -33,7 +33,7 @@ struct MpcFeedback {
 };
 
 // 一帧底盘滤波链的完整数据。PoseTracker 输出 yaw EKF 和倾斜滤波结果，
-// BaseYawMotion 再对 EKF yaw 求滤波角速度和角加速度；MPC 使用的是 base_yaw、
+// BaseYawMotion 再对 EKF yaw 求滤波角速度；角加速度固定为 0。MPC 使用的是 base_yaw、
 // base_yaw_rate、base_yaw_acceleration、slope_angle、slope_direction。
 struct MpcChassisFilter {
     bool valid{};                    // 本帧使用的设备观测是否有效；仿真为 false
@@ -49,8 +49,8 @@ struct MpcChassisFilter {
     double raw_base_yaw_acceleration{};  // PoseTracker 原始差分 yaw 角加速度，rad/s²，MPC 不使用
     std::array<double, 3> base_acceleration{};  // 底盘参考点线加速度，当前固定为 0，m/s²
     double base_yaw_rate{};          // BaseYawMotion 滤波后的底盘 yaw 角速度，MPC 使用，rad/s
-    double base_yaw_acceleration{};  // BaseYawMotion 滤波并限幅后的 yaw 角加速度，MPC 使用，rad/s²
-    double base_yaw_acceleration_unclamped{};  // BaseYawMotion 限幅前的 yaw 角加速度，rad/s²
+    double base_yaw_acceleration{};  // 固定为 0，MPC 使用，rad/s²
+    double base_yaw_acceleration_unclamped{};  // 固定为 0，rad/s²
     double yaw_filter_time_constant{.2};     // PoseTracker yaw EKF 时间常数，s
     double tilt_filter_time_constant{1.};    // PoseTracker 倾斜滤波时间常数，s
     double base_motion_time_constant{.03};   // BaseYawMotion 滤波时间常数，s
@@ -66,7 +66,7 @@ struct MpcSolution {
     // 底盘反解量：世界系方位角按 psi_b = base_yaw + 大 yaw 关节角定义。
     double base_yaw{};              // ψ，多圈连续，rad
     double base_yaw_rate{};         // 底盘世界系 yaw 角速度，rad/s
-    double base_yaw_acceleration{}; // 底盘世界系 yaw 角加速度，rad/s²
+    double base_yaw_acceleration{}; // 底盘世界系 yaw 角加速度，固定为 0，rad/s²
     double slope_angle{}, slope_direction{};  // 坡角、坡向，rad
     double world_big_yaw{};         // 当前大 yaw 世界系方位角，rad
     double world_big_yaw_rate{};    // 当前大 yaw 世界系角速度，rad/s

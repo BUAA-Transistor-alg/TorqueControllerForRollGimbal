@@ -842,7 +842,8 @@ void run_preview(TcrgUiMpcWorker* worker) {
         }
         previous_server_time = obs.server_time;
         const double yaw_rate = base_motion.rate();
-        const double yaw_acceleration = base_motion.acceleration();
+        // 恢复上一版的速度滤波；底盘角加速度固定为 0。
+        const double yaw_acceleration = 0.;
         // 复位、方向、扰动和新目标从同一个输入快照读取。
         std::unique_lock<std::mutex> input_lock(worker->input_mutex);
         const bool reset = worker->reset_requested.exchange(false) || last_time == 0.;
@@ -983,8 +984,8 @@ void run_preview(TcrgUiMpcWorker* worker) {
             chassis.raw_base_yaw_acceleration = obs.base_yaw_acceleration;
             for (int j = 0; j < 3; ++j) chassis.base_acceleration[j] = obs.base_acceleration[j];
             chassis.base_yaw_rate = yaw_rate;
-            chassis.base_yaw_acceleration = yaw_acceleration;
-            chassis.base_yaw_acceleration_unclamped = base_motion.acceleration_raw();
+            chassis.base_yaw_acceleration = 0.;
+            chassis.base_yaw_acceleration_unclamped = 0.;
             chassis.yaw_filter_time_constant = tcrg::device::kDefaultYawTimeConstant;
             chassis.tilt_filter_time_constant = tcrg::device::kDefaultTiltTimeConstant;
             chassis.base_motion_time_constant = config.base_motion_time_constant;
@@ -1098,25 +1099,20 @@ void run_mpc(TcrgUiMpcWorker* worker) {
         input_lock.unlock();
         const std::array<double, 3>& target = worker->target;
 
-        // 底盘 yaw 角速度与角加速度的一阶低通：原始角加速度由差分得到，噪声可达数十 rad/s²，
-        // 直接进入模型会放大预测误差并导致求解器不稳定；滤波后作为模型输入
+        // 底盘 yaw 角速度的一阶低通；角加速度固定为 0。
         if (!worker->base_motion_filter_initialized) {
             worker->filtered_base_yaw_rate = observation.base_yaw_rate;
-            worker->filtered_base_yaw_acceleration = observation.base_yaw_acceleration;
             worker->base_motion_filter_initialized = true;
         } else {
             const double alpha =
                 1.0 - std::exp(-measured_dt / worker->config.base_motion_time_constant);
             worker->filtered_base_yaw_rate +=
                 alpha * (observation.base_yaw_rate - worker->filtered_base_yaw_rate);
-            worker->filtered_base_yaw_acceleration +=
-                alpha * (observation.base_yaw_acceleration -
-                         worker->filtered_base_yaw_acceleration);
         }
+        worker->filtered_base_yaw_acceleration = 0.0;
         const TcrgTerrain terrain{observation.slope_angle, observation.slope_direction};
         const TcrgBaseState base{{0.0, 0.0, 0.0}, observation.base_yaw,
-                                 worker->filtered_base_yaw_rate,
-                                 worker->filtered_base_yaw_acceleration};
+                                 worker->filtered_base_yaw_rate, 0.0};
         // 结构模态陷波：测量角与速度先经过陷波，再送入扰动观测器与 MPC；原始值仍用于保护与日志
         const std::array<double, 3> measurement_angle{
             observation.angle[0], observation.angle[2], observation.angle[3]};

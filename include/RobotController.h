@@ -86,16 +86,15 @@
 //       关节反解，默认时间常数 0.2 s，是目标换算和世界系速度计算的基准。
 //     base_yaw_rate：BaseYawMotion 对 base_yaw 做一阶低通得到的底盘 yaw 角速度，时间常数
 //       0.03 s；没有限幅。MPC 的目标外推、Scene、大 yaw 世界系速度和 joint_pitch_rate 使用它。
-//     base_yaw_acceleration：BaseYawMotion 对 yaw 角速度再做一阶低通得到的角加速度，时间常数
-//       0.03 s，再限幅到 ±8 rad/s²。目标外推的 0.5*a*t² 项使用它。
+//     base_yaw_acceleration：固定为 0，不进行差分或滤波。目标外推不使用角加速度项。
 //     slope_angle、slope_direction：PoseTracker 倾斜滤波后的坡角、坡向，传入 Scene.terrain。
 //     world_big_yaw：base_yaw + 大 yaw 关节角；world_big_yaw_rate：base_yaw_rate + 大 yaw
 //       关节角速度。这两个量是世界系观测量，用于目标外推和状态检查。
 //     control_targets：实际送入 PreviewServo 的 40 个 5 ms 关节目标（未来 5…200 ms）。
 //     target_window：与预测时刻对应的 20 个 10 ms 关节目标（未来 10…200 ms）。
 //       两者都由调用方 set_targets 的世界系大 yaw、关节小 yaw/pitch 序列经过目标换算得到：
-//       大 yaw 在第 i 点减去 base_yaw + base_yaw_rate*t + 0.5*base_yaw_acceleration*t²，
-//       其中 t = (i+1)*5 ms；控制权丢失时按对地角保持/恢复处理。
+//       大 yaw 在第 i 点减去 base_yaw + base_yaw_rate*t，其中 t = (i+1)*5 ms；
+//       控制权丢失时按对地角保持/恢复处理。
 //     torque：本帧实际下发的三轴力矩指令；predicted_angle：PreviewServo 的预测轨迹。
 //
 //   State::chassis（类型 MpcChassisFilter，与 State::mpc.solution->chassis 相同）：
@@ -111,11 +110,11 @@
 //     raw_base_yaw_rate：TcrgDeviceObservation.base_yaw_rate，即 PoseTracker 的
 //       pose.yaw_rate，由原始 IMU/关节反解直接得到；该值没有进入 MPC 的角速度滤波。
 //     raw_base_yaw_acceleration：PoseTracker 由相邻原始 yaw 角速度差分得到的角加速度；
-//       该值也没有进入 MPC 的角加速度滤波。
+//       MPC 不使用该值，控制器角加速度固定为 0。
 //     base_acceleration：底盘参考点线加速度，当前实现固定为 0，仅保留接口。
 //     base_yaw_rate：同 MpcSolution::base_yaw_rate，BaseYawMotion 滤波后的角速度。
-//     base_yaw_acceleration：同 MpcSolution::base_yaw_acceleration，滤波并限幅到 ±8 rad/s²。
-//     base_yaw_acceleration_unclamped：BaseYawMotion 限幅前的角加速度，用于观察滤波冲击。
+//     base_yaw_acceleration：固定为 0，不滤波。
+//     base_yaw_acceleration_unclamped：固定为 0。
 //     yaw_filter_time_constant：PoseTracker yaw EKF 时间常数，默认 0.2 s。
 //     tilt_filter_time_constant：PoseTracker 倾斜滤波时间常数，默认 1.0 s。
 //     base_motion_time_constant：BaseYawMotion 滤波时间常数，默认 0.03 s。
