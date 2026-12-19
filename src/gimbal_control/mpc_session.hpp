@@ -26,7 +26,10 @@ struct Window {
 class TargetSequence {
 public:
     std::uint64_t replace(std::vector<Axes> points);
-    Window sample(const Axes& held, double current_yaw);
+    // 大 yaw 目标为世界系方位角 psi_b；current_joint_yaw 为当前大 yaw 关节角。
+    // base_yaw 及其导数给出底盘世界系 yaw 的当前值和外推，用于换算关节目标。
+    Window sample(const Axes& held, double current_joint_yaw, double base_yaw = 0.,
+                  double base_yaw_rate = 0., double base_yaw_acceleration = 0.);
     void close();
 private:
     std::mutex mutex_;
@@ -55,7 +58,9 @@ public:
     void stop();
     MpcSnapshot latest() const;
     void publish(const Window& window, const TcrgRollLockedState& state, const Axes& torque,
-                 const Trajectory& predicted, std::optional<MpcFeedback> feedback, std::uint32_t flags);
+                 const Trajectory& predicted, std::optional<MpcFeedback> feedback, std::uint32_t flags,
+                 double base_yaw = 0., double base_yaw_rate = 0., double base_yaw_acceleration = 0.,
+                 double slope_angle = 0., double slope_direction = 0.);
     void releasing();
     void finish(MpcState state, Handover handover, const std::string& message);
     void observe(const std::optional<MpcFeedback>& feedback);

@@ -35,10 +35,22 @@ double yaw_shift(double delta) {
     return delta - std::remainder(delta, turn);
 }
 
-void validate(const Axes& point) {
-    for (int j = 0; j < 3; ++j) {
+void validate_initial(const Axes& point) {
+    if (!std::isfinite(point[0]))
+        throw std::invalid_argument("初始大 yaw 角含有非有限值");
+    for (int j = 1; j < 3; ++j) {
         if (!(point[j] >= field_limits.lower[j] && point[j] <= field_limits.upper[j]))
-            throw std::invalid_argument("三轴目标含有非有限值或超出目标范围");
+            throw std::invalid_argument("初始小 yaw 或 pitch 角含有非有限值或超出范围");
+    }
+}
+
+// 大 yaw 目标为世界系方位角，可跨任意圈数；小 yaw 与 pitch 仍为关节角。
+void validate_target(const Axes& point) {
+    if (!std::isfinite(point[0]))
+        throw std::invalid_argument("大 yaw 目标含有非有限值");
+    for (int j = 1; j < 3; ++j) {
+        if (!(point[j] >= field_limits.lower[j] && point[j] <= field_limits.upper[j]))
+            throw std::invalid_argument("小 yaw 或 pitch 目标含有非有限值或超出目标范围");
     }
 }
 }  // namespace
@@ -48,7 +60,7 @@ std::uint64_t TargetSequence::replace(std::vector<Axes> points) {
     // 验证、展开圈数和回收旧序列都在临界区外完成。
     double previous = points.front()[0];
     for (auto& row : points) {
-        validate(row);
+        validate_target(row);
         row[0] += yaw_shift(previous-row[0]);
         previous = row[0];
     }
@@ -59,14 +71,16 @@ std::uint64_t TargetSequence::replace(std::vector<Axes> points) {
     return ++sequence_;
 }
 
-Window TargetSequence::sample(const Axes& held, double current_yaw) {
+Window TargetSequence::sample(const Axes& held, double current_joint_yaw, double base_yaw,
+                              double base_yaw_rate, double base_yaw_acceleration) {
     Window window;
     std::lock_guard<std::mutex> lock(mutex_);
     if (points_.empty()) {
         window.points.fill(held);
         return window;
     }
-    if (!offset_) yaw_shift_ = yaw_shift(current_yaw-points_.front()[0]);
+    // 世界系目标按当前世界系方位角 psi_b 对齐圈数；后续点已在 replace 中按相邻最短角差展开。
+    if (!offset_) yaw_shift_ = yaw_shift(current_joint_yaw + base_yaw - points_.front()[0]);
     window.sequence = sequence_;
     window.offset = offset_;
     // 首个 5 ms 半步直接使用第一个目标，之后在相邻 10 ms 点之间插值。
@@ -81,6 +95,9 @@ Window TargetSequence::sample(const Axes& held, double current_yaw) {
             for (int j = 0; j < 3; ++j) value[j] = .5*(points_[tick/2-1][j] + value[j]);
         }
         value[0] += yaw_shift_;
+        // 第 i 个目标在 (i+1)*5 ms 后执行；减去该时刻外推的底盘 yaw，得到关节目标。
+        const double time = (i + 1) * kTick;
+        value[0] -= base_yaw + base_yaw_rate*time + .5*base_yaw_acceleration*time*time;
     }
     if (offset_ + 1 < end) ++offset_;
     return window;
@@ -119,7 +136,9 @@ MpcFeedback make_feedback(const bcl::serial_comm::AllInfo& info) {
 }
 
 void MpcSession::publish(const Window& window, const TcrgRollLockedState& state, const Axes& torque,
-                         const Trajectory& predicted, std::optional<MpcFeedback> feedback, std::uint32_t flags) {
+                         const Trajectory& predicted, std::optional<MpcFeedback> feedback, std::uint32_t flags,
+                         double base_yaw, double base_yaw_rate, double base_yaw_acceleration,
+                         double slope_angle, double slope_direction) {
     MpcSolution result;
     result.frame_id = ++frames_;
     result.sequence_id = window.sequence;
@@ -129,6 +148,13 @@ void MpcSession::publish(const Window& window, const TcrgRollLockedState& state,
     std::copy_n(state.angle, 3, result.angle.begin());
     std::copy_n(state.velocity, 3, result.velocity.begin());
     result.torque = torque;
+    result.base_yaw = base_yaw;
+    result.base_yaw_rate = base_yaw_rate;
+    result.base_yaw_acceleration = base_yaw_acceleration;
+    result.slope_angle = slope_angle;
+    result.slope_direction = slope_direction;
+    result.world_big_yaw = base_yaw + state.angle[0];
+    result.world_big_yaw_rate = base_yaw_rate + state.velocity[0];
     result.control_targets = window.points;
     for (std::size_t i = 0; i < predicted.size(); ++i) result.target_window[i] = window.points[2*i+1];
     result.predicted_angle = predicted;
@@ -248,7 +274,7 @@ void MpcController::start(std::string device) {
 }
 
 void MpcController::start_simulation(Axes initial) {
-    detail::validate(initial);
+    detail::validate_initial(initial);
     session_->start({}, initial);
 }
 

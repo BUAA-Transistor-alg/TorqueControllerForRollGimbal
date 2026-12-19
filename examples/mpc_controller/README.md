@@ -19,7 +19,7 @@ target_link_libraries(my_app PRIVATE tcrg::gimbal_control)
 
 ## 大 yaw 连续旋转与小 yaw、pitch 联动
 
-联动程序通过 `MpcController` 提交三轴绝对角序列。可直接运行包内的可执行程序，也可以用上面的命令从源码重新构建。必须明确选择 `--simulate` 或 `--device`。下面的仿真从大 yaw 2.95 rad 附近开始，可以观察跨过 π 时三个关节的目标和跟踪情况。
+联动程序通过 `MpcController` 提交大 yaw 世界系方位角与小 yaw、pitch 关节角序列。可直接运行包内的可执行程序，也可以用上面的命令从源码重新构建。必须明确选择 `--simulate` 或 `--device`。下面的仿真从大 yaw 2.95 rad 附近开始，可以观察跨过 π 时三个关节的目标和跟踪情况。
 
 ```bash
 ./bin/mpc_rotation --simulate
@@ -37,9 +37,9 @@ target_link_libraries(my_app PRIVATE tcrg::gimbal_control)
 ./bin/mpc_rotation --device --continuous --pitch-hz 0.5 --pitch-amplitude 0.20
 ```
 
-程序以接管时保持的大 yaw 目标为 `x0`，用 1.5 s 将小 yaw 和 pitch 过渡到起点。正向旋转开始时 `t = 0`，每次有效控制更新推进 5 ms。定时模式一次提交整段轨迹，持续模式每段覆盖 2 s，剩余约 1 s 时按 `offset_ticks` 接续。相邻目标点间隔 10 ms，时间单位为秒。
+程序以接管时保持的大 yaw 世界系方位角为 `x0`，用 1.5 s 将小 yaw 和 pitch 过渡到起点。正向旋转开始时 `t = 0`，每次有效控制更新推进 5 ms。定时模式一次提交整段轨迹，持续模式每段覆盖 2 s，剩余约 1 s 时按 `offset_ticks` 接续。相邻目标点间隔 10 ms，时间单位为秒。
 
-- 大 yaw 连续角为 `x = x0 + 1.0 * t`。只在传入接口时把大 yaw 转换到 `[-π, π]`。
+- 大 yaw 世界系方位角为 `x = x0 + 1.0 * t`。示例在生成点时取 `[-π, π]` 内的等效角；接口接受任意有限值。
 - 小 yaw 取 `std::remainder(-x, 1.2)`，目标在 `[-0.6, +0.6] rad` 内，每隔约 1.2 s 跳变一次。控制器对相邻点间的 5 ms 半步做线性插值，实际运动受速度和加速度限制，跳变附近存在跟踪滞后。
 - pitch 取 `-0.1363 + A * sin(2πft - π/2)`。默认频率 `f = 0.5 Hz`、振幅 `A = 0.20 rad`，目标从 −0.3363 rad 起步，最高 +0.0637 rad。最大振幅 0.2893 rad 可覆盖整个目标范围。启动前检查 `0 < f < 50 Hz`、`2πfA ≤ 1.8 rad/s` 和 `(2πf)²A ≤ 14 rad/s²`。
 
@@ -65,18 +65,19 @@ if (data.state == MpcState::Active && data.solution && data.solution->sequence_i
 }
 ```
 
-`set_targets(big_yaw, small_yaw, pitch)` 接受三个 `std::vector<double>`，每轴至少一个点。也可调用 `set_targets(std::vector<Axes>)`，每行依次为大 yaw、小 yaw、pitch 的绝对关节角，单位为 rad。单点保持可写作 `mpc.set_targets({{0., 0., -.12}})`。roll 没有目标入口。
+`set_targets(big_yaw, small_yaw, pitch)` 接受三个 `std::vector<double>`，每轴至少一个点。也可调用 `set_targets(std::vector<Axes>)`，每行依次为大 yaw 世界系方位角与本车小 yaw、pitch 关节角，单位为 rad。`big_yaw` 的语义为 `psi_b = base_yaw + 大 yaw 关节角`，按底盘 yaw 及其导数外推换算为关节目标。单点保持可写作 `mpc.set_targets({{0., 0., -.12}})`。roll 没有目标入口。
 
 | 轴 | 目标范围 | 角度约定 |
 | --- | --- | --- |
-| 大 yaw | `[-π, π]` | 首点按当前姿态选择最近的等效角，后续点按相邻最短角差展开。多圈路径应保证相邻转角小于 π |
-| 小 yaw | `[-0.9822, 0.9346]` | 原始编码器坐标 |
+| 大 yaw | 任意有限值 | 世界系方位角 `psi_b = base_yaw + 大 yaw 关节角`；首点按当前世界系方位角 `base_yaw + 大 yaw 关节角` 选择最近等效角，后续点按相邻最短角差展开。控制器按底盘 yaw 外推换算成关节目标；多圈路径应保证相邻转角小于 π |
+| 小 yaw | `[-0.9822, 0.9346]` | 原始编码器坐标，关节角 |
 | pitch | `[-0.4256, 0.1530]` | 标定后的关节角 |
 
 提交时由调用线程校验并接收整条序列，返回递增的序号。无效输入抛出 `std::invalid_argument`，原序列继续执行。停止接收目标后，提交合法序列返回 `0`。可以在启动前提交，未提交时控制器保持经过限幅的初始位形。
 
 - 控制线程按 200 Hz 独立运行。提交与读取无需等待解算完成。每次提交整体替换旧序列，下一次取目标时从首点开始。同一周期内多次提交只使用最后一次。已经取走旧目标的解算仍会以原序号发布。
-- 每个目标点间隔 10 ms，整个预测窗口为 200 ms。新序列第一次解算的 5 ms 和 10 ms 目标都是第一个点，其后按 5 ms 线性插值。每次有效控制更新前进半个点，跳过重复反馈时不前进。各轴独立复制最后一个点，保持到下一次提交或停止。
+- 每个目标点间隔 10 ms，整个预测窗口为 200 ms。新序列第一次解算的 5 ms 和 10 ms 目标都是第一个点，其后按 5 ms 线性插值。每次有效控制更新前进半个点，跳过重复反馈时不前进。各轴独立复制最后一个点，保持到下一次提交或停止。大 yaw 每个 5 ms 目标按该时刻外推的 `base_yaw + base_yaw_rate*t + 0.5*base_yaw_acceleration*t²` 从世界系方位角减去，得到关节目标；因此底盘旋转时关节目标自动反向补偿，以保持世界系方位角。
+- 大 yaw 的速度反馈使用相对地面的角速度 `base_yaw_rate + 大 yaw 关节角速度`；电机速度、加速度限幅、力矩限幅、摩擦前馈、轴间耦合和阻尼增益调度仍按关节量。`solution->base_yaw`、`base_yaw_rate`、`base_yaw_acceleration`、`slope_angle`、`slope_direction`、`world_big_yaw`、`world_big_yaw_rate` 给出本帧底盘反解量；`solution->angle`、`velocity`、`target_window`、`control_targets` 均为关节系。
 - 例如 pitch 输入 `[a,b,c]` 时，第一次解算的 `target_window` 为 `[a,b,c,c,…]`，5 ms 后为 `[(a+b)/2,(b+c)/2,c,c,…]`，再过 5 ms 为 `[b,c,c,c,…]`。
 
 `latest()` 返回按值复制的 `MpcSnapshot`。实际状态通过 `state` 判断，首次解算前 `solution` 为空。读取速度与控制频率无关。跨线程共享同一对象时，应在析构前结束调用方对它的访问。
@@ -85,8 +86,11 @@ if (data.state == MpcState::Active && data.solution && data.solution->sequence_i
 | --- | --- |
 | `solution->frame_id`、`sequence_id`、`offset_ticks` | 解算帧号、使用的目标序号、从该序列首帧累计的 5 ms 步数。序号 0 表示启动保持 |
 | `solution->angle`、`velocity`、`torque` | 本次解算的三轴关节角、估计角速度和力矩指令，单位为 rad、rad/s、N·m |
-| `solution->predicted_angle`、`target_window` | 同一帧的预测位置与目标，各 20×3，行对应未来 10、20、…、200 ms。大 yaw 保留累计圈数 |
-| `solution->control_targets` | 本帧送入控制器的 40×3 目标，步长 5 ms。第 `2*i+1` 行等于 `target_window[i]`，下标从 0 开始 |
+| `solution->base_yaw`、`base_yaw_rate`、`base_yaw_acceleration` | 底盘世界系 yaw、角速度和角加速度反解量；`base_yaw` 多圈连续 |
+| `solution->slope_angle`、`slope_direction` | 坡角、坡向反解量（rad） |
+| `solution->world_big_yaw`、`world_big_yaw_rate` | 当前大 yaw 世界系方位角 `base_yaw + angle[0]` 与角速度 `base_yaw_rate + velocity[0]` |
+| `solution->predicted_angle`、`target_window` | 同一帧的预测位置与关节系目标，各 20×3，行对应未来 10、20、…、200 ms。大 yaw 保留累计圈数 |
+| `solution->control_targets` | 本帧送入控制器的 40×3 关节系目标，步长 5 ms。第 `2*i+1` 行等于 `target_window[i]`，下标从 0 开始 |
 | `frequency_hz` | 控制线程完成的最近至多 200 个解算间隔数除以实际经过秒数。首帧和停止后为 0，重复读取快照不增加计数 |
 | `feedback->all_info` | `SerialCommClient::vis_get_all_info()` 返回的完整 `bcl::serial_comm::AllInfo`，按值保存在本次快照中 |
 | `feedback->mcu` | 原始角度、角速度、力矩回读和温度，顺序为大 yaw、roll、小 yaw、pitch。`roll_torque_mode` 和 `roll_command` 为模式和指令回显 |

@@ -62,9 +62,11 @@ std::atomic<bool> stop_requested{false};
 static_assert(std::atomic<bool>::is_always_lock_free);
 void request_stop(int) noexcept { stop_requested.store(true, std::memory_order_relaxed); }
 
-bool at_rest(const MpcSolution& frame, const Axes& home) {
+bool at_rest(const MpcSolution& frame, const Axes& home, double home_world_yaw) {
     constexpr Axes tolerance{.022, .024, .015}, speed{.14, .25, .25};
-    for (int i = 0; i < 3; ++i) {
+    if (!(std::abs(frame.world_big_yaw - home_world_yaw) < tolerance[0] &&
+          std::abs(frame.world_big_yaw_rate) < speed[0])) return false;
+    for (int i = 1; i < 3; ++i) {
         if (!(std::abs(frame.angle[i] - home[i]) < tolerance[i] && std::abs(frame.velocity[i]) < speed[i]))
             return false;
     }
@@ -88,6 +90,7 @@ void show(const MpcSnapshot& data) {
 bool run(MpcController& mpc, const Options& opt) {
     enum class Phase { Holding, Rotating, Returning } phase = Phase::Holding;
     Axes home{};
+    double home_world_yaw = 0.;
     std::uint64_t sequence = 0, last_frame = 0, first_tick = 0, end_tick = 0, still_since = 0;
     std::uint32_t warnings = 0;
     auto display = std::chrono::steady_clock::now();
@@ -98,7 +101,10 @@ bool run(MpcController& mpc, const Options& opt) {
         if (data.state != MpcState::Active || !data.solution) return false;
         const auto& frame = *data.solution;
         if (frame.sequence_id != sequence || frame.frame_id == last_frame) continue;
-        if (!last_frame) home = frame.target_window.front();
+        if (!last_frame) {
+            home = frame.target_window.front();
+            home_world_yaw = frame.base_yaw + home[0];
+        }
         if (frame.frame_id > last_frame + 4) still_since = 0;
         last_frame = frame.frame_id;
         if (data.limits_seen != warnings) {
@@ -112,10 +118,13 @@ bool run(MpcController& mpc, const Options& opt) {
         }
         if (phase == Phase::Rotating) {
             if (stop_requested.load() || (!opt.continuous && frame.offset_ticks >= end_tick)) {
-                // 无限旋转配置只返回最近的等效朝向。有限行程保留全部圈数，沿反向退回。
+                // 无限旋转配置只返回最近的世界系等效朝向。有限行程保留全部圈数，沿反向退回。
                 if (opt.continuous)
-                    home[0] += rotation::turn * std::round((frame.angle[0] - home[0]) / rotation::turn);
-                auto path = rotation::return_path(frame.angle, home);
+                    home_world_yaw += rotation::turn *
+                        std::round((frame.world_big_yaw - home_world_yaw) / rotation::turn);
+                const Axes current{frame.world_big_yaw, frame.angle[1], frame.angle[2]};
+                const Axes world_home{home_world_yaw, home[1], home[2]};
+                auto path = rotation::return_path(current, world_home);
                 end_tick = 2 * path.size() - 1;
                 sequence = mpc.set_targets(std::move(path));
                 if (!sequence) return false;
@@ -124,12 +133,13 @@ bool run(MpcController& mpc, const Options& opt) {
             } else if (opt.continuous && frame.offset_ticks >= 199) {
                 // 每段覆盖 2 s，提前约 1 s 续传。按已消费的控制周期推进，保留余数与正弦相位。
                 first_tick += frame.offset_ticks + 1;
-                sequence = mpc.set_targets(opt.motion.points(home, first_tick, 201));
+                const Axes world_home{home_world_yaw, home[1], home[2]};
+                sequence = mpc.set_targets(opt.motion.points(world_home, first_tick, 201));
                 if (!sequence) return false;
             }
             continue;
         }
-        if (frame.offset_ticks < end_tick || !at_rest(frame, home)) {
+        if (frame.offset_ticks < end_tick || !at_rest(frame, home, home_world_yaw)) {
             still_since = 0;
             continue;
         }
@@ -143,7 +153,8 @@ bool run(MpcController& mpc, const Options& opt) {
         const auto count = opt.continuous ? 201 : rotation::approach_points + 1 +
                                                    std::llround(opt.seconds / rotation::point_dt);
         end_tick = 2 * count - 1;
-        sequence = mpc.set_targets(opt.motion.points(home, 0, count));
+        const Axes world_home{home_world_yaw, home[1], home[2]};
+        sequence = mpc.set_targets(opt.motion.points(world_home, 0, count));
         if (!sequence) return false;
         still_since = 0;
         phase = Phase::Rotating;

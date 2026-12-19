@@ -2,9 +2,9 @@
 
 // tcrg::control::RobotController —— 对外的三轴云台控制接口。
 //
-// 本接口以 MpcController 为控制内核（大 yaw、小 yaw、pitch 三轴绝对角序列，roll 机械锁定），
-// 并按旧工程 /home/huhu233/rm2027/TorqueController 的 tcs::RobotController 形式，补充
-// “三轴目标之外的其他控制量”输入与按来源分组的状态读取。
+// 本接口以 MpcController 为控制内核（大 yaw 世界系方位角、小 yaw 与 pitch 关节角序列，
+// roll 机械锁定），并按旧工程 /home/huhu233/rm2027/TorqueController 的 tcs::RobotController
+// 形式，补充“三轴目标之外的其他控制量”输入与按来源分组的状态读取。
 //
 // 一、旧 tcs::RobotController 输入在本接口中的对应（原含义）
 //   auto_aim_enable（原含义：自瞄总开关，与电控手动开关相与）
@@ -13,7 +13,8 @@
 //   yaw_torque_only_mode（原含义：yaw 轴仅力矩模式，true = 仅力矩，false = 力矩 + 位置/速度内环）
 //       当前大 yaw、小 yaw 由本控制器直接输出纯力矩，控制期间恒为仅力矩模式。
 //   target_yaw、pitch_target_angle（原含义：yaw、pitch 目标角）
-//       对应 set_targets() 的大 yaw、pitch 目标；本接口同时支持小 yaw 目标，目标均为序列。
+//       大 yaw 目标对应 set_targets() 的世界系方位角 psi_b = base_yaw + 大 yaw 关节角；
+//       pitch 目标对应 pitch 关节角序列。本接口同时支持小 yaw 关节目标。
 //   fire（原含义：火控/开火）
 //       对应 CaptureControl::shutter_release（协议 capture_control.shutter_release，快门释放）。
 //   integral_enable（原含义：yaw 力矩积分补偿开关）
@@ -47,6 +48,13 @@
 //   写入的 platform_drive（云台收拢、底盘控制权、底盘位移）不在本接口输入中，只通过
 //   State::mpc.feedback->all_info 读取。进入控制前拍摄通道必须空闲；接管后拍摄控制由
 //   本接口负责，停止或交还时恢复关闭。
+//
+// 四、当前目标与速度反馈
+//   大 yaw 目标为世界系方位角 psi_b = base_yaw + 大 yaw 关节角，控制器按底盘 yaw 及其
+//   导数外推换算为关节目标；小 yaw、pitch 目标仍为关节角。大 yaw 速度反馈以相对地面的
+//   角速度为基准，电机速度、加速度限幅与力矩限幅仍按关节量。当前底盘反解量见
+//   MpcSolution::base_yaw、base_yaw_rate、base_yaw_acceleration、slope_angle、slope_direction、
+//   world_big_yaw、world_big_yaw_rate。
 
 #include "gimbal_control/mpc_controller.hpp"
 
@@ -117,9 +125,10 @@ public:
 
     // start 会请求现场设备控制权。初始检查和控制均在独立线程内进行。
     void start(std::string device = "/bcl_serial_comm");
-    void start_simulation(Axes initial = {});      // 三轴前向动力学，不访问设备
+    void start_simulation(Axes initial = {});      // 三轴前向动力学，不访问设备；底盘静止
 
-    // 每行一个三轴绝对角（rad），点间隔 10 ms。下次取目标时从首点开始。
+    // 每行一个大 yaw 世界系方位角与本车小 yaw、pitch 关节角（rad），点间隔 10 ms。
+    // 大 yaw 目标按 psi_b = base_yaw + 大 yaw 关节角换算；下次取目标时从首点开始。
     // 可在启动前提交。成功返回新序号，停止接收时返回 0，非法参数抛出 invalid_argument。
     std::uint64_t set_targets(std::vector<Axes> points);
     // 每轴至少一个点。较短的轴独立保持末点。

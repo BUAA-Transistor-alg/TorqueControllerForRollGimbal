@@ -38,8 +38,15 @@ struct MpcSolution {
     std::uint64_t completed_ns{};   // CLOCK_MONOTONIC 纳秒
     double server_time{};           // 本次控制使用的反馈时间，仿真为 0
     Axes angle{}, velocity{}, torque{};  // 解算使用的关节状态及本次指令，三轴顺序
-    Samples control_targets{};      // 实际控制输入，未来 5、10、…、200 ms
-    Trajectory target_window{};     // 与预测同一组时刻，未来 10、20、…、200 ms
+    // 底盘反解量：世界系方位角按 psi_b = base_yaw + 大 yaw 关节角定义。
+    double base_yaw{};              // ψ，多圈连续，rad
+    double base_yaw_rate{};         // 底盘世界系 yaw 角速度，rad/s
+    double base_yaw_acceleration{}; // 底盘世界系 yaw 角加速度，rad/s²
+    double slope_angle{}, slope_direction{};  // 坡角、坡向，rad
+    double world_big_yaw{};         // 当前大 yaw 世界系方位角，rad
+    double world_big_yaw_rate{};    // 当前大 yaw 世界系角速度，rad/s
+    Samples control_targets{};      // 实际控制输入（关节系），未来 5、10、…、200 ms
+    Trajectory target_window{};     // 与预测同一组时刻的关节系目标，未来 10、20、…、200 ms
     Trajectory predicted_angle{};
     std::uint32_t limit_flags{};    // 本帧告警，位定义见 TCRG_UI_LIMIT_*
 };
@@ -70,9 +77,11 @@ public:
 
     // start 会请求实机控制权。初始检查和控制均在独立线程内进行。
     void start(std::string device = "/bcl_serial_comm");
-    void start_simulation(Axes initial = {});  // 三轴前向动力学，不访问设备
+    void start_simulation(Axes initial = {});  // 三轴前向动力学，不访问设备；底盘静止，base_yaw 为零
 
-    // 每行一个三轴绝对角（rad），点间隔 10 ms。下次取目标时从首点开始。
+    // 每行一个大 yaw 世界系方位角与本车小 yaw、pitch 关节角（rad），点间隔 10 ms。
+    // 大 yaw 目标按 psi_b = base_yaw + 大 yaw 关节角换算为关节目标，可传任意有限值；
+    // 小 yaw、pitch 仍为关节角。下次取目标时从首点开始。
     // 可在启动前提交。成功返回新序号，停止接收时返回 0，非法参数抛出 invalid_argument。
     std::uint64_t set_targets(std::vector<Axes> points);
     // 每轴至少一个点。较短的轴独立保持末点。

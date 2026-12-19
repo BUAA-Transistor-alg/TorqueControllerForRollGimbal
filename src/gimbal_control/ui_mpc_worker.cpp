@@ -869,7 +869,9 @@ void run_preview(TcrgUiMpcWorker* worker) {
         double preview_age_ms = -1.;
         detail::Window window;
         if (worker->session) {
-            window = worker->session->targets.sample(worker->target, state.angle[0]);
+            // 大 yaw 目标为世界系方位角 psi_b，按底盘 yaw 及其外推换算为关节目标。
+            window = worker->session->targets.sample(worker->target, state.angle[0], obs.base_yaw,
+                                                      yaw_rate, yaw_acceleration);
             rolling = window.rolling;
             preview_age_ms = rolling < 0 ? -1. : 0.;
         } else {
@@ -913,7 +915,9 @@ void run_preview(TcrgUiMpcWorker* worker) {
         const auto& bias = servo.bias();
         TcrgMpcInfo info{};
         if (worker->session) {
-            worker->session->publish(window, state, u, trajectory, raw_feedback(worker->device), motion.flags);
+            worker->session->publish(window, state, u, trajectory, raw_feedback(worker->device), motion.flags,
+                                      obs.base_yaw, yaw_rate, yaw_acceleration,
+                                      obs.slope_angle, obs.slope_direction);
         } else {
             publish_state(worker, obs, worker->target, torque, bias, {}, seconds, elapsed, info,
                           yaw_rate, yaw_acceleration, motion.flags, &trajectory, sequence);

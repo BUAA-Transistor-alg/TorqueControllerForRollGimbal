@@ -10,7 +10,7 @@ int main() {
     MpcController controller;
     controller.start_simulation({0., 0., -.12});
 
-    // 三轴位置每 10 ms 一个点。大 yaw 与小 yaw 各保持一个目标。
+    // 大 yaw 为世界系方位角，小 yaw 与 pitch 为关节角；每 10 ms 一个目标点。
     std::vector<double> pitch;
     for (int i = 0; i < 100; ++i) pitch.push_back(-.12 + .001*i);
     auto id = controller.set_targets({0.}, {0.}, pitch);

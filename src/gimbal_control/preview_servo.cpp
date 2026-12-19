@@ -517,9 +517,15 @@ Axes PreviewServo::command(const Scene& scene, const TcrgRollLockedState& state,
     constexpr double yaw_ratio = .18;
     const double same_direction = std::clamp(v_[0]*v_[1]/.025, 0., 1.);
     yaw_activity_ = std::max(level, .96*yaw_activity_);
+    // 大 yaw 速度反馈以相对地面的角速度为准。目标序列已将世界系目标减去底盘 yaw，
+    // v_[0] 与 state.velocity[0] 都按关节速度给出；两者同时加上底盘 yaw 角速度后相减，
+    // 得到世界系速度误差。速度与加速度限幅、摩擦/惯量前馈、轴间耦合、速度估计延迟前导
+    // 和阻尼增益调度仍使用关节量。
+    const double big_yaw_world_rate = scene.base.yaw_rate + state.velocity[0];
     for (int j = 0; j < 3; ++j) {
         const double e = q_[j] - state.angle[j];
-        const double dv = v_[j] - state.velocity[j];
+        const double dv = j == 0 ? (scene.base.yaw_rate + v_[0]) - big_yaw_world_rate
+                                 : v_[j] - state.velocity[j];
         double brake = j == 0 ? 0. : braking(state.angle[j], state.velocity[j],
             limits_.lower[j] - limits_.margin, limits_.upper[j] + limits_.margin, limits_.margin);
         double relative = 0.;

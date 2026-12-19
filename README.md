@@ -19,7 +19,7 @@ python3 tests/roll_locked_python_check.py
 
 ## C++17 独立控制接口
 
-[接口 `MpcController`](<include/gimbal_control/mpc_controller.hpp>) 直接在调用进程中启动 200 Hz 控制线程。`set_targets()` 接收任意长度的三轴位置序列，新序列在下一次取目标时从首点开始，较短的轴和序列尾部保持末点。`latest()` 返回完整的串口服务快照 `feedback->all_info`、原有 MCU 与 IMU 字段、同一帧的三轴目标与预测、实测频率和交还状态。详细时序和异常处理见[接口说明](<examples/mpc_controller/README.md>)。
+[接口 `MpcController`](<include/gimbal_control/mpc_controller.hpp>) 直接在调用进程中启动 200 Hz 控制线程。`set_targets()` 接收任意长度的三轴目标序列，新序列在下一次取目标时从首点开始，较短的轴和序列尾部保持末点。大 yaw 目标为世界系方位角 `psi_b = base_yaw + 大 yaw 关节角`，按底盘 yaw 外推换算为关节目标；小 yaw、pitch 为关节角。`latest()` 返回完整的串口服务快照 `feedback->all_info`、原有 MCU 与 IMU 字段、同一帧的关节目标与预测、底盘反解量、实测频率和交还状态。详细时序和异常处理见[接口说明](<examples/mpc_controller/README.md>)。
 
 [对外接口 `RobotController`](<include/RobotController.h>) 在 MpcController 之上补充其他控制量输入与按来源分组的状态读取：`set_capture_control()` 设置拍摄控制，`getState()` 返回 MCU、IMU 与 MPC 状态，`set()` 可同时提交目标序列与拍摄控制。接口输入与字段说明见该头文件开头。
 

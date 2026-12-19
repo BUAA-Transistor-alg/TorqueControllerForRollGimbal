@@ -72,6 +72,66 @@ void check_targets() {
           frame.points[1] == frame.points[0] && frame.points[3] == Axes{.4, .3, -.2}, "新目标未从第一点开始");
 }
 
+void check_world_targets() {
+    detail::TargetSequence sequence;
+    constexpr double pi = 3.141592653589793;
+    const double joint = .2, base = .8, rate = .3, accel = .4;
+    const double world = base + joint;
+    const auto id = sequence.replace({{world, .1, -.1}, {world + .02, .12, -.12}});
+    check(id == 1, "世界系目标替换失败");
+    const auto window = sequence.sample({0., 0., 0.}, joint, base, rate, accel);
+    for (int i = 0; i < 4; ++i) {
+        const double t = (i + 1) * kTick;
+        const double target = i < 2 ? world : i == 2 ? world + .01 : world + .02;
+        const double expected = target - (base + rate * t + .5 * accel * t * t);
+        check(std::abs(window.points[i][0] - expected) < 1.e-12, "世界系大 yaw 目标未按底盘外推换算");
+    }
+    // 输入可跨任意圈数；首次采样按当前世界系方位角取最近等效角。
+    const auto shifted = sequence.replace({{world + 2. * pi, .1, -.1}});
+    check(shifted == 2, "任意圈数的世界系目标被拒绝");
+    const auto wrap = sequence.sample({0., 0., 0.}, joint, base, 0., 0.);
+    check(std::abs(wrap.points[0][0] - joint) < 1.e-12, "世界系目标未对齐到当前圈数");
+}
+
+// 底盘以恒定角速度旋转、目标保持同一世界系方位角时，大 yaw 关节应反向补偿；
+// 速度阻尼使用世界系角速度，电机限幅仍按关节速度。
+void check_world_base_motion() {
+    std::unique_ptr<TcrgContext, decltype(&tcrg_context_destroy)> context(tcrg_context_create(1), tcrg_context_destroy);
+    check(context != nullptr, "创建旋转底盘测试上下文失败");
+    constexpr double base_rate = .5;
+    Scene scene{context.get(), &detail::field_model(), tcrg::device::kCalibratedRoll, {},
+                {{}, 0., base_rate, 0.}};
+    TcrgRollLockedState state{{0., 0., -.12}, {}};
+    Axes zero{}, applied{};
+    check(tcrg_roll_locked_inverse_dynamics(scene.context, scene.model, scene.roll, &scene.terrain,
+          &scene.base, &state, zero.data(), applied.data()) == 0, "旋转底盘初始支撑力矩计算失败");
+    detail::TargetSequence sequence;
+    check(sequence.replace({{0., 0., -.12}}) == 1, "旋转底盘世界系目标提交失败");
+    PreviewServo servo;
+    servo.reset(state, applied, detail::field_limits);
+    double base_yaw = 0.;
+    double worst_world = 0., worst_rate = 0.;
+    for (int i = 0; i < 800; ++i) {
+        const Axes held{state.angle[0], state.angle[1], state.angle[2]};
+        const auto window = sequence.sample(held, state.angle[0], base_yaw, base_rate, 0.);
+        const Axes command = servo.command(scene, state, window.points);
+        TcrgRollLockedState next{};
+        check(tcrg_roll_locked_forward_step(scene.context, scene.model, scene.roll, &scene.terrain,
+              &scene.base, &state, command.data(), kTick, 1, &next) == 0, "旋转底盘正推失败");
+        state = next;
+        base_yaw += base_rate * kTick;
+        scene.base.yaw = base_yaw;
+        if (i >= 500) {
+            worst_world = std::max(worst_world, std::abs(base_yaw + state.angle[0]));
+            worst_rate = std::max(worst_rate, std::abs(base_rate + state.velocity[0]));
+        }
+    }
+    check(worst_world < .02 && worst_rate < .05, "底盘旋转时大 yaw 未保持世界系方位角");
+    // 电机限幅仍检查关节角速度，不把世界系速度当成电机速度。
+    check(std::abs(state.velocity[0]) < 2.3 && std::abs(state.velocity[0] + base_rate) < .05,
+          "旋转底盘下关节速度或世界系速度异常");
+}
+
 void check_feedback_copy() {
     // 直接对 BirdCamLink 的原生结构验证六组字段的复制和快照的生命周期。
     bcl::serial_comm::AllInfo info{};
@@ -89,11 +149,15 @@ void check_feedback_copy() {
     info.server_info = {10., 299., 9.997, 9.998, 9.996, 9.995};
 
     detail::MpcSession session;
-    session.publish({}, {}, {}, {}, detail::make_feedback(info), 0);
+    session.publish({}, {}, {}, {}, detail::make_feedback(info), 0, .5, .2, .1, .3, .4);
     const auto saved = session.latest();
     check(saved.state == MpcState::Active && saved.feedback && saved.solution &&
-          saved.solution->server_time == saved.feedback->all_info.server_info.timestamp,
-          "控制解算与串口快照的时间戳不一致");
+          saved.solution->server_time == saved.feedback->all_info.server_info.timestamp &&
+          saved.solution->base_yaw == .5 && saved.solution->base_yaw_rate == .2 &&
+          saved.solution->base_yaw_acceleration == .1 && saved.solution->slope_angle == .3 &&
+          saved.solution->slope_direction == .4 && saved.solution->world_big_yaw == .5 &&
+          saved.solution->world_big_yaw_rate == .2,
+          "控制解算与串口快照或底盘反解量不一致");
     session.finish(MpcState::ReadOnly, Handover::Confirmed, {});
     info = {};
     info.server_info.timestamp = 11.;
@@ -139,7 +203,7 @@ void check_thread() {
     invalid([&] { controller.set_targets({}, {0.}, {0.}); });
     invalid([&] { controller.set_targets({{0., 1., -.1}}); });
     invalid([&] { controller.set_targets({{0., .1, .154}}); });
-    invalid([&] { controller.set_targets({{3.15, .1, 0.}}); });
+    invalid([&] { controller.set_targets({{std::nan(""), .1, 0.}}); });
     const Axes initial{-.1, .02, -.12};
     std::vector<Axes> path;
     for (int i = 0; i < 80; ++i) path.push_back({-.1+.002*i, .02-.001*i, -.12+.0008*i});
@@ -269,6 +333,8 @@ int main(int argc, char** argv) {
     }
     check(argc == 1, "无效的测试参数");
     check_targets();
+    check_world_targets();
+    check_world_base_motion();
     check_feedback_copy();
     check_frequency();
     check_unavailable();
