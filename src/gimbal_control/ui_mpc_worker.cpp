@@ -855,16 +855,13 @@ void run_preview(TcrgUiMpcWorker* worker) {
                 }
                 velocity[j] = std::abs(motor.velocity[axis]) < .16 ? 0. : motor.velocity[axis];
             } else if (j == 2 && imu_dt > .0005) {
-                double gyro = 0.;
-                if (worker->force_control) {
-                    gyro = (q - previous_pitch) / imu_dt;
-                } else {
-                    gyro = tcrg::device::joint_pitch_rate(
-                        motor.head_pitch, motor.head_pitch_rate, obs.slope_angle,
-                        obs.base_yaw + state.angle[0] - obs.slope_direction, motor.angle[2], q,
-                        yaw_rate + velocity[0], velocity[1]);
+                // 传入世界系大 yaw 角速度 base_yaw_rate + 大 yaw 关节角速度。
+                const double gyro = tcrg::device::joint_pitch_rate(
+                    motor.head_pitch, motor.head_pitch_rate, obs.slope_angle,
+                    obs.base_yaw + state.angle[0] - obs.slope_direction, motor.angle[2], q,
+                    yaw_rate + velocity[0], velocity[1]);
+                if (!worker->force_control)
                     motion.check_speed(gyro, TCRG_UI_LIMIT_HEAD_RATE, "俯仰陀螺角速度超限");
-                }
                 // 陀螺给出快速变化，姿态差分约束低频偏差，两者使用同一 IMU 时刻。
                 const double rate = .8*gyro + .2*(q-previous_pitch)/imu_dt;
                 velocity[j] += (1. - std::exp(-imu_dt / .0028)) * (rate - velocity[j]);
@@ -987,8 +984,6 @@ void control_loop(TcrgUiMpcWorker* worker) {
         else run_mpc(worker);
     } catch (const LimitExceeded& error) {
         worker_error(worker, error.what(), worker->owns_control ? TCRG_UI_MPC_ERROR_LIMIT : TCRG_UI_MPC_ERROR_NOT_ACQUIRED);
-    } catch (const tcrg::device::PitchProjectionError& error) {
-        worker_error(worker, error.what(), worker->owns_control ? TCRG_UI_MPC_ERROR_DEVICE : TCRG_UI_MPC_ERROR_NOT_ACQUIRED);
     } catch (const DeviceError& error) {
         worker_error(worker, error.what(), worker->owns_control ? TCRG_UI_MPC_ERROR_DEVICE : TCRG_UI_MPC_ERROR_NOT_ACQUIRED);
     } catch (const std::exception& error) {

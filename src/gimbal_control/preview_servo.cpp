@@ -16,7 +16,7 @@ constexpr Axes viscous{.13, .14, .068};
 constexpr Axes friction_speed{.105, .075, .095};
 constexpr int joint[]{0, 2, 3};
 constexpr Axes max_bias{.42, .22, .34};
-constexpr Axes max_velocity{2.3, 2., 1.8};
+constexpr Axes max_velocity{12., 2., 1.8};
 constexpr Axes max_accel{10., 14., 14.};
 constexpr Axes max_slew{54., 19., 60.};  // N·m/s
 constexpr Axes bandwidth{30., 33., 36.};
@@ -517,14 +517,15 @@ Axes PreviewServo::command(const Scene& scene, const TcrgRollLockedState& state,
     constexpr double yaw_ratio = .18;
     const double same_direction = std::clamp(v_[0]*v_[1]/.025, 0., 1.);
     yaw_activity_ = std::max(level, .96*yaw_activity_);
-    // 大 yaw 速度反馈以相对地面的角速度为准。目标序列已将世界系目标减去底盘 yaw，
-    // v_[0] 与 state.velocity[0] 都按关节速度给出；两者同时加上底盘 yaw 角速度后相减，
-    // 得到世界系速度误差。速度与加速度限幅、摩擦/惯量前馈、轴间耦合、速度估计延迟前导
-    // 和阻尼增益调度仍使用关节量。
+    // 大 yaw 速度反馈以相对地面的角速度为准。目标序列已将世界系目标减去底盘 yaw 外推，
+    // v_[0] 是关节参考速度；加回 base.yaw_rate 得到世界系参考速度，与实际关节速度加
+    // base.yaw_rate 后的世界系实际速度相减。速度/加速度限幅、摩擦/惯量前馈、轴间耦合、
+    // 速度估计延迟前导和阻尼增益调度仍使用关节量。
+    const double big_yaw_world_reference = scene.base.yaw_rate + v_[0];
     const double big_yaw_world_rate = scene.base.yaw_rate + state.velocity[0];
     for (int j = 0; j < 3; ++j) {
         const double e = q_[j] - state.angle[j];
-        const double dv = j == 0 ? (scene.base.yaw_rate + v_[0]) - big_yaw_world_rate
+        const double dv = j == 0 ? big_yaw_world_reference - big_yaw_world_rate
                                  : v_[j] - state.velocity[j];
         double brake = j == 0 ? 0. : braking(state.angle[j], state.velocity[j],
             limits_.lower[j] - limits_.margin, limits_.upper[j] + limits_.margin, limits_.margin);

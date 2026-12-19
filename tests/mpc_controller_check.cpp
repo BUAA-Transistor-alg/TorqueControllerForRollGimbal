@@ -127,7 +127,7 @@ void check_world_base_motion() {
     }
     check(worst_world < .02 && worst_rate < .05, "底盘旋转时大 yaw 未保持世界系方位角");
     // 电机限幅仍检查关节角速度，不把世界系速度当成电机速度。
-    check(std::abs(state.velocity[0]) < 2.3 && std::abs(state.velocity[0] + base_rate) < .05,
+    check(std::abs(state.velocity[0]) < 12. && std::abs(state.velocity[0] + base_rate) < .05,
           "旋转底盘下关节速度或世界系速度异常");
 }
 

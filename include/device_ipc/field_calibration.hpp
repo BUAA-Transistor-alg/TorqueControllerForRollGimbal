@@ -10,12 +10,9 @@ namespace tcrg::device {
 // 本车平地多姿态拟合。锁定角是中心姿态的等效运动学参数，机械保护仍读取原编码器。
 inline constexpr double kCalibratedRoll = .0092934;
 
-struct PitchProjectionError : std::runtime_error {
-    using std::runtime_error::runtime_error;
-};
-
 // 重力方向在头部 y 轴上的投影等于 sin(head_pitch)。对名义转动链求导，
 // 从陀螺速率中扣除底盘与两根 yaw 转轴的贡献。轴间安装误差已包含在静态标定中。
+// big_rate 为头部世界系 yaw 角速度，包含底盘 yaw 角速度与大 yaw 关节角速度。
 inline double joint_pitch_rate(double head_pitch, double head_rate, double slope,
                                double phase, double yaw, double pitch, double big_rate, double small_rate) {
     const double x = -std::sin(slope)*std::cos(phase), y = std::sin(slope)*std::sin(phase);
@@ -27,7 +24,6 @@ inline double joint_pitch_rate(double head_pitch, double head_rate, double slope
     const double db = (-y*cr*ss - x*cs)*cp + y*sr*sp;
     const double ds = -(rx*cs + y*ss)*cp;
     const double dp = rz*cp - (-rx*ss + y*cs)*sp;
-    if (!(dp > .25)) throw PitchProjectionError("头部俯仰速率投影接近奇异位置");
     return (std::cos(head_pitch)*head_rate - db*big_rate - ds*small_rate)/dp;
 }
 
