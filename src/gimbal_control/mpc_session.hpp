@@ -61,7 +61,8 @@ public:
     void publish(const Window& window, const TcrgRollLockedState& state, const Axes& torque,
                  const Trajectory& predicted, std::optional<MpcFeedback> feedback, std::uint32_t flags,
                  double base_yaw = 0., double base_yaw_rate = 0., double base_yaw_acceleration = 0.,
-                 double slope_angle = 0., double slope_direction = 0.);
+                 double slope_angle = 0., double slope_direction = 0.,
+                 const MpcChassisFilter& chassis = {});
     void releasing();
     void finish(MpcState state, Handover handover, const std::string& message);
     void observe(const std::optional<MpcFeedback>& feedback);

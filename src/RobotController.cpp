@@ -60,6 +60,7 @@ std::uint64_t RobotController::set(const std::vector<double>& big_yaw,
 RobotController::State RobotController::getState() const {
     State state;
     state.mpc = mpc_.latest();
+    if (state.mpc.solution) state.chassis = state.mpc.solution->chassis;
     if (!state.mpc.feedback) return state;
 
     const auto& feedback = *state.mpc.feedback;

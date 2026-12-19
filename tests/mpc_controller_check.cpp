@@ -247,8 +247,25 @@ void check_feedback_copy() {
     info.nav_to_vision.predicted[bcl::serial_comm::kPredictionPointCount - 1].velocity[2] = -1.5f;
     info.server_info = {10., 299., 9.997, 9.998, 9.996, 9.995};
 
+    MpcChassisFilter chassis{};
+    chassis.valid = true;
+    chassis.server_time = 10.;
+    chassis.mcu_age = .001;
+    chassis.imu_age = .002;
+    chassis.base_yaw = .5;
+    chassis.slope_angle = .3;
+    chassis.slope_direction = .4;
+    chassis.raw_base_yaw_rate = .7;
+    chassis.raw_base_yaw_acceleration = .8;
+    chassis.base_acceleration = {.1, .2, .3};
+    chassis.base_yaw_rate = .2;
+    chassis.base_yaw_acceleration = .1;
+    chassis.base_yaw_acceleration_unclamped = .15;
+    chassis.yaw_filter_time_constant = .03;
+    chassis.tilt_filter_time_constant = 1.;
+    chassis.base_motion_time_constant = .03;
     detail::MpcSession session;
-    session.publish({}, {}, {}, {}, detail::make_feedback(info), 0, .5, .2, .1, .3, .4);
+    session.publish({}, {}, {}, {}, detail::make_feedback(info), 0, .5, .2, .1, .3, .4, chassis);
     const auto saved = session.latest();
     check(saved.state == MpcState::Active && saved.feedback && saved.solution &&
           saved.solution->server_time == saved.feedback->all_info.server_info.timestamp &&
@@ -257,6 +274,20 @@ void check_feedback_copy() {
           saved.solution->slope_direction == .4 && saved.solution->world_big_yaw == .5 &&
           saved.solution->world_big_yaw_rate == .2,
           "控制解算与串口快照或底盘反解量不一致");
+    check(saved.solution->chassis.valid && saved.solution->chassis.server_time == 10. &&
+          saved.solution->chassis.mcu_age == .001 && saved.solution->chassis.imu_age == .002 &&
+          saved.solution->chassis.base_yaw == .5 && saved.solution->chassis.slope_angle == .3 &&
+          saved.solution->chassis.slope_direction == .4 &&
+          saved.solution->chassis.raw_base_yaw_rate == .7 &&
+          saved.solution->chassis.raw_base_yaw_acceleration == .8 &&
+          saved.solution->chassis.base_acceleration == std::array<double, 3>{.1, .2, .3} &&
+          saved.solution->chassis.base_yaw_rate == .2 &&
+          saved.solution->chassis.base_yaw_acceleration == .1 &&
+          saved.solution->chassis.base_yaw_acceleration_unclamped == .15 &&
+          saved.solution->chassis.yaw_filter_time_constant == .03 &&
+          saved.solution->chassis.tilt_filter_time_constant == 1. &&
+          saved.solution->chassis.base_motion_time_constant == .03,
+          "底盘滤波数据未随解算发布");
     session.finish(MpcState::ReadOnly, Handover::Confirmed, {});
     info = {};
     info.server_info.timestamp = 11.;
@@ -409,6 +440,10 @@ void check_unavailable() {
     });
     for (const auto& point : held.solution->control_targets) check(point == Axes{}, "失权时控制目标未保持实际角");
     for (const auto& point : held.solution->target_window) check(point == Axes{}, "失权时目标窗口未保持实际角");
+    check(!held.solution->chassis.valid && held.solution->chassis.yaw_filter_time_constant == .03 &&
+          held.solution->chassis.tilt_filter_time_constant == 1. &&
+          held.solution->chassis.base_motion_time_constant == .03,
+          "设备缺失时的底盘滤波数据错误");
     std::this_thread::sleep_for(25ms);
     check(controller.latest().state == MpcState::Active, "设备缺失导致线程退出");
     const auto final = controller.stop();

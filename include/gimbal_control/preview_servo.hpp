@@ -28,7 +28,8 @@ class BaseYawMotion {
 public:
     void update(double angle, double dt, double time_constant);
     double rate() const { return rate_; }
-    double acceleration() const;
+    double acceleration() const;      // 限幅到 ±8 rad/s² 后的模型输入
+    double acceleration_raw() const { return acceleration_; }  // 限幅前的滤波器输出
 private:
     bool initialized_ = false;
     double last_ = 0., rate_ = 0., acceleration_ = 0.;

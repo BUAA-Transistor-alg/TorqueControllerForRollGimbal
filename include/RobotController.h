@@ -63,6 +63,59 @@
 //   保持当前实际关节角；从 false 切换为 true 后 1 s 内，每拍以当前实际保持值为起点，按
 //   单调时间线性插值到控制目标，大 yaw 在对地角上插值，小 yaw、pitch 在关节角上插值，
 //   目标窗口按底盘 yaw 外推换算为关节目标。插值期间暂停滚动目标标记，结束后恢复正常目标。
+//
+// 五、MPC 使用状态、目标与完整底盘滤波数据（State::mpc.solution、State::chassis）
+//   实机路径在控制线程内把反馈整理成 MPC 状态和 Scene，再交给 PreviewServo；以下字段都是
+//   同一帧的数据。
+//
+//   State::mpc.solution：
+//     angle[0..2]：MPC 实际使用的关节角，顺序为大 yaw、小 yaw、pitch。
+//       大 yaw：原始 mcu_data.yaw_big_position 经 2π 解卷绕后的连续关节角。
+//       小 yaw：原始 mcu_data.yaw_small_position。
+//       pitch：PoseTracker 输出的标定后 pitch 关节角，已由 calibrate_measurement 处理，
+//       与 State::mcu.angle[3] 的原始 MCU pitch 有标定差值。
+//     velocity[0..2]：MPC 实际使用的关节角速度估计，顺序同上。
+//       大 yaw：关节角 25 ms 历史差分再按增益混入原始 mcu_data.yaw_big_velocity。
+//       小 yaw：关节角历史差分再混入原始 mcu_data.yaw_small_velocity。
+//       pitch：joint_pitch_rate 用头部 pitch、头部角速度、坡角、坡向、世界系大 yaw 角速度
+//       （base_yaw_rate + 大 yaw 关节角速度）和小 yaw 速度投影得到，再与 pitch 角度差分融合。
+//       复位首帧用原始电机速度初始化；这些估计值写入 MpcSolution::velocity。
+//     base_yaw：PoseTracker yaw EKF 输出的底盘对地 yaw，多圈连续；EKF 输入为头部 IMU 和
+//       关节反解，默认时间常数 0.03 s，是目标换算和世界系速度计算的基准。
+//     base_yaw_rate：BaseYawMotion 对 base_yaw 做一阶低通得到的底盘 yaw 角速度，时间常数
+//       0.03 s；没有限幅。MPC 的目标外推、Scene、大 yaw 世界系速度和 joint_pitch_rate 使用它。
+//     base_yaw_acceleration：BaseYawMotion 对 yaw 角速度再做一阶低通得到的角加速度，时间常数
+//       0.03 s，再限幅到 ±8 rad/s²。目标外推的 0.5*a*t² 项使用它。
+//     slope_angle、slope_direction：PoseTracker 倾斜滤波后的坡角、坡向，传入 Scene.terrain。
+//     world_big_yaw：base_yaw + 大 yaw 关节角；world_big_yaw_rate：base_yaw_rate + 大 yaw
+//       关节角速度。这两个量是世界系观测量，用于目标外推和状态检查。
+//     control_targets：实际送入 PreviewServo 的 40 个 5 ms 关节目标（未来 5…200 ms）。
+//     target_window：与预测时刻对应的 20 个 10 ms 关节目标（未来 10…200 ms）。
+//       两者都由调用方 set_targets 的世界系大 yaw、关节小 yaw/pitch 序列经过目标换算得到：
+//       大 yaw 在第 i 点减去 base_yaw + base_yaw_rate*t + 0.5*base_yaw_acceleration*t²，
+//       其中 t = (i+1)*5 ms；控制权丢失时按对地角保持/恢复处理。
+//     torque：本帧实际下发的三轴力矩指令；predicted_angle：PreviewServo 的预测轨迹。
+//
+//   State::chassis（类型 MpcChassisFilter，与 State::mpc.solution->chassis 相同）：
+//     valid：本帧是否有有效设备观测；仿真为 false；强制路径反馈丢失时沿用最近一次观测。
+//     server_time、mcu_age、imu_age：观测服务端时间戳，以及距电控、IMU 接收的时间。
+//     base_yaw、slope_angle、slope_direction：同 MpcSolution 的 EKF yaw 和倾斜滤波值。
+//     raw_base_yaw_rate：TcrgDeviceObservation.base_yaw_rate，即 PoseTracker 的
+//       pose.yaw_rate，由原始 IMU/关节反解直接得到；该值没有进入 MPC 的角速度滤波。
+//     raw_base_yaw_acceleration：PoseTracker 由相邻原始 yaw 角速度差分得到的角加速度；
+//       该值也没有进入 MPC 的角加速度滤波。
+//     base_acceleration：底盘参考点线加速度，当前实现固定为 0，仅保留接口。
+//     base_yaw_rate：同 MpcSolution::base_yaw_rate，BaseYawMotion 滤波后的角速度。
+//     base_yaw_acceleration：同 MpcSolution::base_yaw_acceleration，滤波并限幅到 ±8 rad/s²。
+//     base_yaw_acceleration_unclamped：BaseYawMotion 限幅前的角加速度，用于观察滤波冲击。
+//     yaw_filter_time_constant：PoseTracker yaw EKF 时间常数，默认 0.03 s。
+//     tilt_filter_time_constant：PoseTracker 倾斜滤波时间常数，默认 1.0 s。
+//     base_motion_time_constant：BaseYawMotion 滤波时间常数，默认 0.03 s。
+//
+//   State::mcu、State::imu 是原始 MCU、头部 IMU 数据；State::mcu.chassis_imu_yaw 和
+//   chassis_imu_omega 是 MCU 自带的原始底盘 IMU 字段，MPC 的 base_yaw、base_yaw_rate 来自
+//   PoseTracker 和 BaseYawMotion。State::mpc.feedback->all_info 保存完整串口快照。
+//   仿真路径不访问设备，State::chassis.valid 为 false，base_yaw 及其导数为零。
 
 #include "gimbal_control/mpc_controller.hpp"
 
@@ -118,12 +171,16 @@ public:
 
     // MPC 控制状态；字段定义与 MpcSnapshot 一致。
     using MpcData = MpcSnapshot;
+    // 底盘滤波链完整数据，字段和计算方式见本文件第五节及 MpcChassisFilter。
+    using ChassisData = MpcChassisFilter;
 
     // 按来源分组的统一状态。完整串口快照通过 State::mpc.feedback->all_info 读取。
+    // chassis 与 mpc.solution->chassis 是同一帧的数据，单独提供便于直接读取底盘滤波结果。
     struct State {
         McuData mcu;
         ImuData imu;
         MpcData mpc;
+        ChassisData chassis;
     };
 
     RobotController();

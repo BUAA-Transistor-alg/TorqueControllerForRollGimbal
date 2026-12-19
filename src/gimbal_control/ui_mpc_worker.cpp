@@ -7,6 +7,7 @@
 #include "gimbal_control/preview_servo.hpp"
 #include "gimbal_control/preview_timing.hpp"
 #include "device_ipc/all_info.hpp"
+#include "device_ipc/chassis_pose.hpp"
 #include "device_ipc/field_calibration.hpp"
 #include "gimbal_control/motion_limits.hpp"
 
@@ -966,9 +967,26 @@ void run_preview(TcrgUiMpcWorker* worker) {
         const auto& bias = servo.bias();
         TcrgMpcInfo info{};
         if (worker->session) {
+            MpcChassisFilter chassis{};
+            chassis.valid = obs.server_time > 0.;
+            chassis.server_time = obs.server_time;
+            chassis.mcu_age = obs.mcu_age;
+            chassis.imu_age = obs.imu_age;
+            chassis.base_yaw = obs.base_yaw;
+            chassis.slope_angle = obs.slope_angle;
+            chassis.slope_direction = obs.slope_direction;
+            chassis.raw_base_yaw_rate = obs.base_yaw_rate;
+            chassis.raw_base_yaw_acceleration = obs.base_yaw_acceleration;
+            for (int j = 0; j < 3; ++j) chassis.base_acceleration[j] = obs.base_acceleration[j];
+            chassis.base_yaw_rate = yaw_rate;
+            chassis.base_yaw_acceleration = yaw_acceleration;
+            chassis.base_yaw_acceleration_unclamped = base_motion.acceleration_raw();
+            chassis.yaw_filter_time_constant = tcrg::device::kDefaultYawTimeConstant;
+            chassis.tilt_filter_time_constant = tcrg::device::kDefaultTiltTimeConstant;
+            chassis.base_motion_time_constant = config.base_motion_time_constant;
             worker->session->publish(window, state, u, trajectory, raw_feedback(worker->device), motion.flags,
                                       obs.base_yaw, yaw_rate, yaw_acceleration,
-                                      obs.slope_angle, obs.slope_direction);
+                                      obs.slope_angle, obs.slope_direction, chassis);
         } else {
             publish_state(worker, obs, worker->target, torque, bias, {}, seconds, elapsed, info,
                           yaw_rate, yaw_acceleration, motion.flags, &trajectory, sequence);

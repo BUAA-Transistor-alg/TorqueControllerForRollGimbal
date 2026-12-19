@@ -119,7 +119,7 @@ MpcFeedback make_feedback(const bcl::serial_comm::AllInfo& info) {
 void MpcSession::publish(const Window& window, const TcrgRollLockedState& state, const Axes& torque,
                          const Trajectory& predicted, std::optional<MpcFeedback> feedback, std::uint32_t flags,
                          double base_yaw, double base_yaw_rate, double base_yaw_acceleration,
-                         double slope_angle, double slope_direction) {
+                         double slope_angle, double slope_direction, const MpcChassisFilter& chassis) {
     MpcSolution result;
     result.frame_id = ++frames_;
     result.sequence_id = window.sequence;
@@ -140,6 +140,7 @@ void MpcSession::publish(const Window& window, const TcrgRollLockedState& state,
     for (std::size_t i = 0; i < predicted.size(); ++i) result.target_window[i] = window.points[2*i+1];
     result.predicted_angle = predicted;
     result.limit_flags = flags;
+    result.chassis = chassis;
     const double frequency = rate_.record(result.completed_ns);
     std::lock_guard<std::mutex> lock(output_);
     snapshot_.state = MpcState::Active;

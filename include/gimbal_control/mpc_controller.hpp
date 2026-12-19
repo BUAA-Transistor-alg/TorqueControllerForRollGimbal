@@ -4,6 +4,7 @@
 #include "gimbal_control/trajectory.hpp"
 #include "serial_comm/SerialCommTypes.hpp"
 
+#include <array>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -31,6 +32,26 @@ struct MpcFeedback {
     bcl::serial_comm::AllInfo all_info{};
 };
 
+// 一帧底盘滤波链的完整数据。PoseTracker 输出 yaw EKF 和倾斜滤波结果，
+// BaseYawMotion 再对 EKF yaw 求滤波角速度和角加速度；MPC 使用的是 base_yaw、
+// base_yaw_rate、base_yaw_acceleration、slope_angle、slope_direction。
+struct MpcChassisFilter {
+    bool valid{};                    // 本帧使用的设备观测是否有效；仿真为 false
+    double server_time{};            // 观测服务端时间戳，CLOCK_MONOTONIC 秒
+    double mcu_age{}, imu_age{};     // 观测时刻距电控、IMU 接收时间，秒
+    double base_yaw{};               // PoseTracker yaw EKF 输出，MPC 使用的底盘对地 yaw，多圈连续，rad
+    double slope_angle{}, slope_direction{};  // PoseTracker 倾斜滤波后的坡角、坡向，rad
+    double raw_base_yaw_rate{};      // PoseTracker 原始反解的底盘 yaw 角速度，rad/s，MPC 不使用
+    double raw_base_yaw_acceleration{};  // PoseTracker 原始差分 yaw 角加速度，rad/s²，MPC 不使用
+    std::array<double, 3> base_acceleration{};  // 底盘参考点线加速度，当前固定为 0，m/s²
+    double base_yaw_rate{};          // BaseYawMotion 滤波后的底盘 yaw 角速度，MPC 使用，rad/s
+    double base_yaw_acceleration{};  // BaseYawMotion 滤波并限幅后的 yaw 角加速度，MPC 使用，rad/s²
+    double base_yaw_acceleration_unclamped{};  // BaseYawMotion 限幅前的 yaw 角加速度，rad/s²
+    double yaw_filter_time_constant{.03};    // PoseTracker yaw EKF 时间常数，s
+    double tilt_filter_time_constant{1.};    // PoseTracker 倾斜滤波时间常数，s
+    double base_motion_time_constant{.03};   // BaseYawMotion 滤波时间常数，s
+};
+
 struct MpcSolution {
     std::uint64_t frame_id{};       // 已完成的解算帧，从 1 开始
     std::uint64_t sequence_id{};    // 0 表示保持启动位置
@@ -49,6 +70,7 @@ struct MpcSolution {
     Trajectory target_window{};     // 与预测同一组时刻的关节系目标，未来 10、20、…、200 ms
     Trajectory predicted_angle{};
     std::uint32_t limit_flags{};    // 本帧告警，位定义见 TCRG_UI_LIMIT_*
+    MpcChassisFilter chassis{};     // 本帧底盘滤波链的完整数据
 };
 
 enum class MpcState { Idle, Starting, Active, Releasing, ReadOnly, Stopped, Failed };

@@ -44,6 +44,12 @@ int main() {
         return s.mpc.state == MpcState::Active && s.mpc.solution;
     });
     check(state.mpc.simulated && !state.mcu.valid && !state.imu.valid, "仿真状态错误");
+    check(!state.chassis.valid && state.chassis.yaw_filter_time_constant == .03 &&
+          state.chassis.tilt_filter_time_constant == 1. &&
+          state.chassis.base_motion_time_constant == .03 &&
+          state.chassis.base_yaw == state.mpc.solution->base_yaw &&
+          state.chassis.base_yaw_rate == state.mpc.solution->base_yaw_rate,
+          "仿真底盘滤波数据状态错误");
 
     // 目标范围保护已移除；超出旧范围的目标仍会提交并同时更新拍摄控制。
     controller.set_capture_control(false, false);
