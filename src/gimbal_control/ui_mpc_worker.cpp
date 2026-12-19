@@ -1,6 +1,8 @@
 #include "gimbal_control/ui_mpc_worker.h"
 #include "mpc_session.hpp"
 
+#include "control_authority_target.hpp"
+
 #include "gimbal_control/pitch_controller.h"
 #include "gimbal_control/preview_servo.hpp"
 #include "gimbal_control/preview_timing.hpp"
@@ -786,6 +788,7 @@ void run_preview(TcrgUiMpcWorker* worker) {
         limits.torque[j] = config.torque_limit[j];
     }
     PreviewServo servo;
+    detail::ControlAuthorityTarget authority_target;
     constexpr int index[3] = {0, 2, 3};
     Axes last{}, velocity{};
     std::array<Axes, 7> history{};
@@ -910,6 +913,20 @@ void run_preview(TcrgUiMpcWorker* worker) {
         } else {
             window.points = preview_targets_locked(worker, servo, rolling, preview_age_ms);
             window.sequence = worker->preview_sequence;
+        }
+        // 主机失去控制权时大 yaw 保持当前对地角，小 yaw、pitch 保持实际关节角；
+        // 恢复后 1 s 内大 yaw 在对地角上插值，小 yaw、pitch 在关节角上插值。
+        bool authority_override = false;
+        if (worker->session) {
+            const Axes authority_actual{state.angle[0], state.angle[1], state.angle[2]};
+            authority_override = authority_target.apply(
+                motor.host_control != 0, authority_actual, obs.base_yaw, yaw_rate, yaw_acceleration,
+                monotonic_ns(now) * 1.e-9, window.points);
+        }
+        if (authority_override) {
+            window.rolling = -1;
+            rolling = -1;
+            preview_age_ms = -1.;
         }
         const auto& targets = window.points;
         const auto sequence = window.sequence;

@@ -1,5 +1,6 @@
 #include "gimbal_control/mpc_controller.hpp"
 #include "device_ipc/field_calibration.hpp"
+#include "control_authority_target.hpp"
 #include "mpc_session.hpp"
 
 #include <algorithm>
@@ -129,6 +130,103 @@ void check_world_base_motion() {
     // 电机限幅仍检查关节角速度，不把世界系速度当成电机速度。
     check(std::abs(state.velocity[0]) < 12. && std::abs(state.velocity[0] + base_rate) < .05,
           "旋转底盘下关节速度或世界系速度异常");
+}
+
+void check_authority_target() {
+    const double base_yaw = .7, base_rate = .4, base_accel = .2;
+    const auto base_future = [&](int i) {
+        const double time = (i + 1) * kTick;
+        return base_yaw + base_rate*time + .5*base_accel*time*time;
+    };
+    const auto held_target = [&](const Axes& actual, int i) {
+        return Axes{base_yaw + actual[0] - base_future(i), actual[1], actual[2]};
+    };
+    detail::ControlAuthorityTarget authority;
+    Samples control{};
+    for (int i = 0; i < kSteps; ++i) control[i] = {.20 + .002*i, -.10 + .001*i, .05 - .0005*i};
+    Samples targets = control;
+    const Axes actual{.9, .2, -.3};
+    // 启动时已有主机控制权：不插值，控制目标保持原值。
+    check(!authority.apply(true, actual, base_yaw, base_rate, base_accel, 0., targets),
+          "初始控制目标被改写");
+    for (int i = 0; i < kSteps; ++i) check(targets[i] == control[i], "初始控制目标被改写");
+
+    // 失去控制权：大 yaw 保持当前对地角，小 yaw、pitch 保持实际关节角。
+    const Axes moved{1.1, .25, -.35};
+    targets = control;
+    check(authority.apply(false, moved, base_yaw, base_rate, base_accel, .5, targets),
+          "失去控制权时未进入保持");
+    for (int i = 0; i < kSteps; ++i)
+        check(targets[i] == held_target(moved, i), "失去控制权时目标未保持当前对地角");
+    // 保持期间每拍跟随当前实际角，底盘运动时大 yaw 关节目标反向补偿。
+    const Axes held{1.3, .3, -.4};
+    targets = control;
+    check(authority.apply(false, held, base_yaw, base_rate, base_accel, .6, targets),
+          "保持期间未更新实际角");
+    for (int i = 0; i < kSteps; ++i) {
+        check(targets[i] == held_target(held, i), "保持期间目标未跟随当前对地角");
+        check(std::abs(targets[i][0] + base_future(i) - (base_yaw + held[0])) < 1.e-12,
+              "保持期间大 yaw 对地角发生变化");
+    }
+
+    // false -> true：大 yaw 在对地角上、小 yaw 与 pitch 在关节角上 1 s 内线性插值到控制值。
+    targets = control;
+    check(authority.apply(true, held, base_yaw, base_rate, base_accel, .7, targets),
+          "恢复控制权时未进入插值");
+    for (int i = 0; i < kSteps; ++i) check(targets[i] == held_target(held, i), "恢复起点不是保持值");
+    const Axes current{1.35, .32, -.42};
+    targets = control;
+    check(authority.apply(true, current, base_yaw, base_rate, base_accel, 1.2, targets),
+          "恢复控制权 0.5 s 时应仍在插值");
+    for (int i = 0; i < kSteps; ++i) {
+        const double expected_world = (base_yaw + held[0]) +
+            .5*((control[i][0] + base_future(i)) - (base_yaw + held[0]));
+        check(std::abs(targets[i][0] - (expected_world - base_future(i))) < 1.e-12,
+              "恢复控制权大 yaw 对地角插值错误");
+        for (int j = 1; j < 3; ++j)
+            check(std::abs(targets[i][j] - (held[j] + .5*(control[i][j]-held[j]))) < 1.e-12,
+                  "恢复控制权小 yaw 或 pitch 插值错误");
+    }
+    targets = control;
+    check(!authority.apply(true, current, base_yaw, base_rate, base_accel, 1.7, targets),
+          "恢复 1 s 后仍处于插值");
+    for (int i = 0; i < kSteps; ++i) check(targets[i] == control[i], "恢复后目标未回到控制值");
+
+    // 再次失去控制权会中止插值并重新保持当前对地角。
+    targets = control;
+    check(authority.apply(false, current, base_yaw, base_rate, base_accel, 1.8, targets),
+          "再次失去控制权时未保持");
+    for (int i = 0; i < kSteps; ++i)
+        check(targets[i] == held_target(current, i), "再次失去控制权时目标错误");
+    targets = control;
+    check(authority.apply(true, current, base_yaw, base_rate, base_accel, 1.9, targets),
+          "再次恢复时未从当前对地角开始");
+    for (int i = 0; i < kSteps; ++i)
+        check(targets[i] == held_target(current, i), "再次恢复起点错误");
+    const Axes next{1.4, .33, -.43};
+    targets = control;
+    check(authority.apply(true, next, base_yaw, base_rate, base_accel, 2.4, targets),
+          "再次恢复 0.5 s 时应仍在插值");
+    for (int i = 0; i < kSteps; ++i) {
+        const double expected_world = (base_yaw + current[0]) +
+            .5*((control[i][0] + base_future(i)) - (base_yaw + current[0]));
+        check(std::abs(targets[i][0] - (expected_world - base_future(i))) < 1.e-12,
+              "再次恢复大 yaw 对地角插值错误");
+        for (int j = 1; j < 3; ++j)
+            check(std::abs(targets[i][j] - (current[j] + .5*(control[i][j]-current[j]))) < 1.e-12,
+                  "再次恢复小 yaw 或 pitch 插值错误");
+    }
+
+    // 启动时失去控制权，随后恢复。
+    detail::ControlAuthorityTarget fresh;
+    targets = control;
+    check(fresh.apply(false, actual, base_yaw, base_rate, base_accel, 0., targets),
+          "初始失权时未保持");
+    for (int i = 0; i < kSteps; ++i) check(targets[i] == held_target(actual, i), "初始失权目标错误");
+    targets = control;
+    check(fresh.apply(true, actual, base_yaw, base_rate, base_accel, .25, targets),
+          "初始失权后恢复未进入插值");
+    for (int i = 0; i < kSteps; ++i) check(targets[i] == held_target(actual, i), "初始恢复起点错误");
 }
 
 void check_feedback_copy() {
@@ -302,7 +400,13 @@ void check_unavailable() {
     });
     check(!state.simulated && !state.feedback && state.solution && state.handover == Handover::InControl &&
           state.message.empty(), "设备缺失时的强制控制状态错误");
-    check(controller.set_targets({{0., 0., 0.}}) != 0, "设备缺失时仍应接收指令");
+    check(controller.set_targets({{.1, .2, -.3}}) != 0, "设备缺失时仍应接收指令");
+    // 无反馈时 host_control 为 false，目标窗口应保持当前实际角度（初值为零），不执行外部目标。
+    const auto held = wait_for(controller, [](const auto& s) {
+        return s.solution && s.solution->offset_ticks >= 1;
+    });
+    for (const auto& point : held.solution->control_targets) check(point == Axes{}, "失权时控制目标未保持实际角");
+    for (const auto& point : held.solution->target_window) check(point == Axes{}, "失权时目标窗口未保持实际角");
     std::this_thread::sleep_for(25ms);
     check(controller.latest().state == MpcState::Active, "设备缺失导致线程退出");
     const auto final = controller.stop();
@@ -338,6 +442,7 @@ int main(int argc, char** argv) {
     check_targets();
     check_world_targets();
     check_world_base_motion();
+    check_authority_target();
     check_feedback_copy();
     check_frequency();
     check_unavailable();
