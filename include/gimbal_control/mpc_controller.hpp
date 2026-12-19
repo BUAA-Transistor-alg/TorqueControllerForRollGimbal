@@ -78,8 +78,8 @@ public:
     // start 启动强制控制线程。不检查控制权、数据时效、roll 回显、温度、行程和力矩限幅；
     // 设备缺失或反馈异常时保持运行并继续尝试写入，roll 指令力矩始终为零。
     // 控制权不阻止控制：gimbal_controllable != 2 时大 yaw 每拍保持当前实际对地角，
-    // 小 yaw、pitch 保持当前实际关节角；切换回 2 后 1 s 内按单调时间线性插值到控制目标，
-    // 大 yaw 在对地角上插值，小 yaw、pitch 在关节角上插值。
+    // 小 yaw、pitch 保持当前实际关节角；切换回 2 后 1 s 内每拍以当前实际保持值为起点，
+    // 按单调时间线性插值到控制目标，大 yaw 在对地角上插值，小 yaw、pitch 在关节角上插值。
     void start(std::string device = "/bcl_serial_comm");
     void start_simulation(Axes initial = {});  // 三轴前向动力学，不访问设备；底盘静止，base_yaw 为零
 

@@ -11,7 +11,7 @@ namespace tcrg::control::detail {
 
 const TcrgModel& field_model();
 MpcFeedback make_feedback(const bcl::serial_comm::AllInfo& info);
-inline constexpr double base_motion_time_constant = .2;
+inline constexpr double base_motion_time_constant = .03;
 inline constexpr double angular_velocity_limit = 8.;
 inline constexpr ServoLimits field_limits{{-3.141592653589793, -.9822, -.4256},
                                           {3.141592653589793, .9346, .1530},

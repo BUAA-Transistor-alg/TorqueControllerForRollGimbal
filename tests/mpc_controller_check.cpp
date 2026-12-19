@@ -179,12 +179,13 @@ void check_authority_target() {
     check(authority.apply(true, current, base_yaw, base_rate, base_accel, 1.2, targets),
           "恢复控制权 0.5 s 时应仍在插值");
     for (int i = 0; i < kSteps; ++i) {
-        const double expected_world = (base_yaw + held[0]) +
-            .5*((control[i][0] + base_future(i)) - (base_yaw + held[0]));
+        const double held_world = base_yaw + current[0];
+        const double expected_world = held_world +
+            .5*((control[i][0] + base_future(i)) - held_world);
         check(std::abs(targets[i][0] - (expected_world - base_future(i))) < 1.e-12,
               "恢复控制权大 yaw 对地角插值错误");
         for (int j = 1; j < 3; ++j)
-            check(std::abs(targets[i][j] - (held[j] + .5*(control[i][j]-held[j]))) < 1.e-12,
+            check(std::abs(targets[i][j] - (current[j] + .5*(control[i][j]-current[j]))) < 1.e-12,
                   "恢复控制权小 yaw 或 pitch 插值错误");
     }
     targets = control;
@@ -208,12 +209,13 @@ void check_authority_target() {
     check(authority.apply(true, next, base_yaw, base_rate, base_accel, 2.4, targets),
           "再次恢复 0.5 s 时应仍在插值");
     for (int i = 0; i < kSteps; ++i) {
-        const double expected_world = (base_yaw + current[0]) +
-            .5*((control[i][0] + base_future(i)) - (base_yaw + current[0]));
+        const double held_world = base_yaw + next[0];
+        const double expected_world = held_world +
+            .5*((control[i][0] + base_future(i)) - held_world);
         check(std::abs(targets[i][0] - (expected_world - base_future(i))) < 1.e-12,
               "再次恢复大 yaw 对地角插值错误");
         for (int j = 1; j < 3; ++j)
-            check(std::abs(targets[i][j] - (current[j] + .5*(control[i][j]-current[j]))) < 1.e-12,
+            check(std::abs(targets[i][j] - (next[j] + .5*(control[i][j]-next[j]))) < 1.e-12,
                   "再次恢复小 yaw 或 pitch 插值错误");
     }
 

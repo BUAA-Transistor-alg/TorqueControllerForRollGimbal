@@ -60,9 +60,9 @@
 //   roll 轴指令力矩始终为零。目标范围与非有限值输入检查均已移除。
 //   控制权：State::mcu.gimbal_controllable == 2 视为主机可控（true），其他值视为 false。
 //   false 时大 yaw 每拍保持当前实际对地角 base_yaw + 大 yaw 实际关节角，小 yaw、pitch
-//   保持当前实际关节角；从 false 切换为 true 后 1 s 内按单调时间线性插值到控制目标，
-//   大 yaw 在对地角上插值，小 yaw、pitch 在关节角上插值，目标窗口按底盘 yaw 外推换算为
-//   关节目标。插值期间暂停滚动目标标记，结束后恢复正常目标。
+//   保持当前实际关节角；从 false 切换为 true 后 1 s 内，每拍以当前实际保持值为起点，按
+//   单调时间线性插值到控制目标，大 yaw 在对地角上插值，小 yaw、pitch 在关节角上插值，
+//   目标窗口按底盘 yaw 外推换算为关节目标。插值期间暂停滚动目标标记，结束后恢复正常目标。
 
 #include "gimbal_control/mpc_controller.hpp"
 

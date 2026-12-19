@@ -32,7 +32,7 @@ cmake --build build/mpc-example --parallel 4
 build/mpc-example/mpc_example
 ```
 
-**`start()` 启动强制控制并持续写入实机。** 不执行控制权、数据时效、roll 回显、目标范围、温度、行程和力矩限幅等异常保护，也不申请独占写入锁；设备缺失或反馈异常时保持运行。`mcu_data.gimbal_controllable != 2` 时，大 yaw 每拍保持当前实际对地角，小 yaw、pitch 保持当前实际关节角；切回 2 后 1 s 内从保持值线性插值到控制目标。`start_simulation()` 仅运行离线仿真。实机操作前务必阅读[现场部署与保护条件](<ROLL_LOCKED_BRINGUP.md#L44-L70>)。roll 已机械锁定，指令力矩始终为零。
+**`start()` 启动强制控制并持续写入实机。** 不执行控制权、数据时效、roll 回显、目标范围、温度、行程和力矩限幅等异常保护，也不申请独占写入锁；设备缺失或反馈异常时保持运行。`mcu_data.gimbal_controllable != 2` 时，大 yaw 每拍保持当前实际对地角，小 yaw、pitch 保持当前实际关节角；切回 2 后 1 s 内每拍以当前实际保持值为起点线性插值到控制目标。`start_simulation()` 仅运行离线仿真。实机操作前务必阅读[现场部署与保护条件](<ROLL_LOCKED_BRINGUP.md#L44-L70>)。roll 已机械锁定，指令力矩始终为零。
 
 [三轴联动示例](<examples/mpc_controller/rotation.cpp>)通过 `MpcController` 直接控制实机，使用[连续角轨迹](<examples/mpc_controller/rotation.hpp>)计算每个目标点。`build/mpc_rotation --simulate` 可离线验证同一段运动。
 
