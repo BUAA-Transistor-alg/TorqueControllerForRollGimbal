@@ -48,7 +48,8 @@ int main() {
           state.chassis.tilt_filter_time_constant == 1. &&
           state.chassis.base_motion_time_constant == .03 &&
           state.chassis.base_yaw == state.mpc.solution->base_yaw &&
-          state.chassis.base_yaw_rate == state.mpc.solution->base_yaw_rate,
+          state.chassis.base_yaw_rate == state.mpc.solution->base_yaw_rate &&
+          state.chassis.absorbed_angle == std::array<double, 4>{},
           "仿真底盘滤波数据状态错误");
 
     // 目标范围保护已移除；超出旧范围的目标仍会提交并同时更新拍摄控制。

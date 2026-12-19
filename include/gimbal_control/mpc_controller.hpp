@@ -41,6 +41,10 @@ struct MpcChassisFilter {
     double mcu_age{}, imu_age{};     // 观测时刻距电控、IMU 接收时间，秒
     double base_yaw{};               // PoseTracker yaw EKF 输出，MPC 使用的底盘对地 yaw，多圈连续，rad
     double slope_angle{}, slope_direction{};  // PoseTracker 倾斜滤波后的坡角、坡向，rad
+    // PoseTracker absorb_angles 解出的四轴吸收关节角，顺序为大 yaw、roll、小 yaw、pitch。
+    // 它把滤波后底盘姿态与头部 IMU 之间的残差吸收进关节角；roll 锁定时 roll 保持锁定角。
+    // MPC 的大 yaw、小 yaw 状态取原始电机角度，pitch 状态取该吸收角，其余用于姿态反解。
+    std::array<double, 4> absorbed_angle{};
     double raw_base_yaw_rate{};      // PoseTracker 原始反解的底盘 yaw 角速度，rad/s，MPC 不使用
     double raw_base_yaw_acceleration{};  // PoseTracker 原始差分 yaw 角加速度，rad/s²，MPC 不使用
     std::array<double, 3> base_acceleration{};  // 底盘参考点线加速度，当前固定为 0，m/s²

@@ -100,6 +100,12 @@
 //     valid：本帧是否有有效设备观测；仿真为 false；强制路径反馈丢失时沿用最近一次观测。
 //     server_time、mcu_age、imu_age：观测服务端时间戳，以及距电控、IMU 接收的时间。
 //     base_yaw、slope_angle、slope_direction：同 MpcSolution 的 EKF yaw 和倾斜滤波值。
+//     absorbed_angle[0..3]：PoseTracker absorb_angles 输出的四轴吸收关节角，顺序大 yaw、roll、
+//       小 yaw、pitch。计算：target = transpose(filtered_chassis) * imu_rotation，在 roll 锁定
+//       约束下求解关节链 B(q)，使残余旋转 target * transpose(B(q)) 尽量小；残余可为零时沿
+//       零空间把关节角拉向原始测量。输出为 B(q) 对应的关节角，残余旋转再右乘到滤波后底盘
+//       姿态。MPC 的 pitch 状态取该吸收后的 pitch 角；大 yaw、小 yaw 状态取原始电机角；
+//       roll 用于锁定和零力矩处理。
 //     raw_base_yaw_rate：TcrgDeviceObservation.base_yaw_rate，即 PoseTracker 的
 //       pose.yaw_rate，由原始 IMU/关节反解直接得到；该值没有进入 MPC 的角速度滤波。
 //     raw_base_yaw_acceleration：PoseTracker 由相邻原始 yaw 角速度差分得到的角加速度；

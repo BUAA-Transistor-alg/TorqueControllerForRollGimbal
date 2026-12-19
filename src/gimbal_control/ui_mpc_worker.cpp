@@ -819,6 +819,8 @@ void run_preview(TcrgUiMpcWorker* worker) {
         update_feedback(worker, obs);
         TcrgMotorFeedback motor{};
         auto motion = check_feedback(worker, obs, motor);
+        // 在 state 构造覆盖 obs.angle 前保留 PoseTracker 的四轴吸收关节角。
+        const std::array<double, 4> absorbed_angle{obs.angle[0], obs.angle[1], obs.angle[2], obs.angle[3]};
         const double stamp = obs.server_time - obs.mcu_age;
         const double dt = stamp - last_time;
         if (!worker->force_control && last_time > 0 && (dt < 0. || dt > .015))
@@ -975,6 +977,7 @@ void run_preview(TcrgUiMpcWorker* worker) {
             chassis.base_yaw = obs.base_yaw;
             chassis.slope_angle = obs.slope_angle;
             chassis.slope_direction = obs.slope_direction;
+            chassis.absorbed_angle = absorbed_angle;
             chassis.raw_base_yaw_rate = obs.base_yaw_rate;
             chassis.raw_base_yaw_acceleration = obs.base_yaw_acceleration;
             for (int j = 0; j < 3; ++j) chassis.base_acceleration[j] = obs.base_acceleration[j];

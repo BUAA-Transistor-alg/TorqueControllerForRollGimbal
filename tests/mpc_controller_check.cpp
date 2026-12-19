@@ -255,6 +255,7 @@ void check_feedback_copy() {
     chassis.base_yaw = .5;
     chassis.slope_angle = .3;
     chassis.slope_direction = .4;
+    chassis.absorbed_angle = {.11, .22, .33, .44};
     chassis.raw_base_yaw_rate = .7;
     chassis.raw_base_yaw_acceleration = .8;
     chassis.base_acceleration = {.1, .2, .3};
@@ -278,6 +279,7 @@ void check_feedback_copy() {
           saved.solution->chassis.mcu_age == .001 && saved.solution->chassis.imu_age == .002 &&
           saved.solution->chassis.base_yaw == .5 && saved.solution->chassis.slope_angle == .3 &&
           saved.solution->chassis.slope_direction == .4 &&
+          saved.solution->chassis.absorbed_angle == std::array<double, 4>{.11, .22, .33, .44} &&
           saved.solution->chassis.raw_base_yaw_rate == .7 &&
           saved.solution->chassis.raw_base_yaw_acceleration == .8 &&
           saved.solution->chassis.base_acceleration == std::array<double, 3>{.1, .2, .3} &&
@@ -442,7 +444,8 @@ void check_unavailable() {
     for (const auto& point : held.solution->target_window) check(point == Axes{}, "失权时目标窗口未保持实际角");
     check(!held.solution->chassis.valid && held.solution->chassis.yaw_filter_time_constant == .03 &&
           held.solution->chassis.tilt_filter_time_constant == 1. &&
-          held.solution->chassis.base_motion_time_constant == .03,
+          held.solution->chassis.base_motion_time_constant == .03 &&
+          held.solution->chassis.absorbed_angle == std::array<double, 4>{},
           "设备缺失时的底盘滤波数据错误");
     std::this_thread::sleep_for(25ms);
     check(controller.latest().state == MpcState::Active, "设备缺失导致线程退出");
