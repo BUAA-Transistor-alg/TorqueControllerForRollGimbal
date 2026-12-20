@@ -20,7 +20,7 @@ DT = 0.01
 POINTS = 300
 ROLL_LIMIT = (-45.0 * math.pi / 180.0, 5.0 * math.pi / 180.0)
 SMALL_YAW_LIMIT = (-1.0522, 1.0046)
-PITCH_LIMIT = (-0.4956, 0.2680)
+PITCH_LIMIT = (-0.54, 0.24)
 TILT_LIMIT = 20.0 * math.pi / 180.0
 
 

@@ -13,8 +13,8 @@ const TcrgModel& field_model();
 MpcFeedback make_feedback(const bcl::serial_comm::AllInfo& info);
 inline constexpr double base_motion_time_constant = .03;
 inline constexpr double angular_velocity_limit = 8.;
-inline constexpr ServoLimits field_limits{{-3.141592653589793, -.9822, -.4256},
-                                          {3.141592653589793, .9346, .1530},
+inline constexpr ServoLimits field_limits{{-3.141592653589793, -.9822, -.54},
+                                          {3.141592653589793, .9346, .24},
                                           {6.561, 2., 3.992}, .07};
 
 struct Window {

@@ -28,7 +28,7 @@ void check_motion(const Axes& home) {
         const auto& point = window.points[1];
         check(window.sequence == id && window.offset == 2 * i, "轨迹消费时刻错误");
         check(std::abs(path[i][0]) <= pi && std::abs(point[1]) <= .6 &&
-              point[2] >= -.4256 && point[2] <= .1530, "目标超出允许范围");
+              point[2] >= -.54 && point[2] <= .24, "目标超出允许范围");
         if (i < 150) {
             check(point[0] == home[0], "过渡期间大 yaw 提前运动");
         } else {
@@ -36,7 +36,7 @@ void check_motion(const Axes& home) {
             const double x = home[0] + t;
             check(std::abs(point[0] - x) < 1.e-12, "大 yaw 速度或累计角度错误");
             check(std::abs(point[1] - std::remainder(-x, 1.2)) < 1.e-12, "小 yaw 未使用连续大 yaw 目标角");
-            check(std::abs(point[2] - (-.1363 - .18 * std::cos(2 * pi * .65 * t))) < 1.e-12,
+            check(std::abs(point[2] - (-.15 - .18 * std::cos(2 * pi * .65 * t))) < 1.e-12,
                   "pitch 频率、振幅或相位错误");
             if (i > 150 && point[1] - path[i-1][1] > 1.) ++jumps;
         }
@@ -67,12 +67,12 @@ void check_motion(const Axes& home) {
 }  // namespace
 
 int main() {
-    check(Rotation{}.valid() && Rotation{.5, .2893}.valid(), "拒绝了有效的 pitch 正弦参数");
-    check(!Rotation{0., .1}.valid() && !Rotation{.3, .29}.valid() && !Rotation{1.5, .2}.valid() &&
+    check(Rotation{}.valid() && Rotation{.5, .39}.valid(), "拒绝了有效的 pitch 正弦参数");
+    check(!Rotation{0., .1}.valid() && !Rotation{.3, .4}.valid() && !Rotation{1.5, .2}.valid() &&
           !Rotation{4., .03}.valid() && !Rotation{50., .0001}.valid() && !Rotation{.5, std::nan("")}.valid(),
           "接收了无效的 pitch 参数或超出参考速度、加速度的正弦");
-    const auto limits = Rotation{.5, .2893}.points({}, 300, 101);
-    check(std::abs(limits.front()[2] + .4256) < 1.e-12 && std::abs(limits.back()[2] - .153) < 1.e-12,
+    const auto limits = Rotation{.5, .39}.points({}, 300, 101);
+    check(std::abs(limits.front()[2] + .54) < 1.e-12 && std::abs(limits.back()[2] - .24) < 1.e-12,
           "最大振幅未覆盖 pitch 目标范围");
     check_motion({2.95, .002, -.255});
     check_motion({-2.78, -.01, -.231});

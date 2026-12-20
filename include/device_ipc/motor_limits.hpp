@@ -46,7 +46,7 @@ inline MotorLimit motor_limit(double small_yaw, double pitch, const std::array<d
         report(TCRG_DEVICE_WARN_ROLL_SPEED, "roll 编码器角速度超限", roll_speed, "rad/s");
     if (small_yaw < -1.0522 || small_yaw > 1.0046)
         report(TCRG_DEVICE_WARN_SMALL_YAW, "小 yaw 编码器超出允许行程", small_yaw, "rad");
-    if (pitch < -.4956 || pitch > .268)
+    if (pitch < -.54 || pitch > .24)
         report(TCRG_DEVICE_WARN_PITCH, "pitch 编码器超出允许行程", pitch, "rad");
     constexpr const char* reasons[]{"大 yaw 编码器角速度保护", "小 yaw 编码器角速度保护", "pitch 编码器角速度保护"};
     for (int j = 0; j < 3; ++j) {

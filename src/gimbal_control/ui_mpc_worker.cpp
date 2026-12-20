@@ -190,7 +190,7 @@ bool valid_config(const TcrgUiMpcConfig& config, std::string& message) {
     }
     if (config.limit_margin > .07 || !(config.limit_margin >= 0.) ||
         config.target_lower[1] < -.9822 || config.target_upper[1] > .9346 ||
-        config.target_lower[2] < -.4256 || config.target_upper[2] > (config.preview_control ? .153 : .198)) {
+        config.target_lower[2] < -.54 || config.target_upper[2] > .24) {
         message = "小 yaw 或 pitch 的目标及保护余量超过机械行程";
         return false;
     }

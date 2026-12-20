@@ -59,7 +59,7 @@ struct MotionLimits {
     void check_pitch(double head, double calibrated_motor) {
         const double offset = head - calibrated_motor;
         if (!std::isfinite(offset)) throw DeviceError("俯仰姿态或标定电机角无效");
-        if (head < -.4956 || head > .268)
+        if (head < -.54 || head > .24)
             report(TCRG_UI_LIMIT_HEAD_ANGLE, {"俯仰姿态超出行程", head, "rad"});
         if (std::abs(offset) > .075)
             report(TCRG_UI_LIMIT_PITCH_OFFSET, {"俯仰头部与标定电机角偏差超过 0.075 rad", offset, "rad"});

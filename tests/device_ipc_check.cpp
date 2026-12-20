@@ -227,11 +227,11 @@ bool check_roll_torque_mask() {
 bool check_motor_limits() {
     using tcrg::device::motor_limit;
     const double invalid = std::nan("");
-    if (motor_limit(-1.0522, -.4956, {-8., 8., -8.}, 8., 64, .024, -8.) ||
-        motor_limit(1.0046, .268, {8., -8., 8.}, 8., 64, .024, 8.)) return false;
+    if (motor_limit(-1.0522, -.54, {-8., 8., -8.}, 8., 64, .024, -8.) ||
+        motor_limit(1.0046, .24, {8., -8., 8.}, 8., 64, .024, 8.)) return false;
     for (const double yaw : {-1.05221, 1.00461, 5.21247, invalid})
         if (!motor_limit(yaw, 0., {}, 8., 20, .024, 0.)) return false;
-    for (const double pitch : {-.49561, .26801, invalid})
+    for (const double pitch : {-.54001, .24001, invalid})
         if (!motor_limit(0., pitch, {}, 8., 20, .024, 0.)) return false;
     for (int axis = 0; axis < 3; ++axis) {
         std::array<double, 3> speed{};
@@ -243,7 +243,7 @@ bool check_motor_limits() {
                 limit.blocks_write(TCRG_DEVICE_WARN_MOTION, true) == std::isfinite(value)) return false;
         }
     }
-    for (double yaw : {-1.05221, 0., 1.00461}) for (double pitch : {-.49561, 0., .269851}) {
+    for (double yaw : {-1.05221, 0., 1.00461}) for (double pitch : {-.54001, 0., .24001}) {
         for (double position : {.017, .024, .031}) for (double speed : {-8.001, 0., 8.001}) {
             const int flags = (yaw ? TCRG_DEVICE_WARN_SMALL_YAW : 0) | (pitch ? TCRG_DEVICE_WARN_PITCH : 0) |
                               (position != .024 ? TCRG_DEVICE_WARN_ROLL_ANGLE : 0) |
@@ -258,13 +258,13 @@ bool check_motor_limits() {
             }
         }
     }
-    const auto hot = motor_limit(1.01, .269851, {10., 0., 0.}, 8., 65, .031, 8.01);
-    for (const auto& fault : {hot, motor_limit(5.21247, .269851, {9., 0., 0.}, 8., 20, .031, -9.),
+    const auto hot = motor_limit(1.01, .24001, {10., 0., 0.}, 8., 65, .031, 8.01);
+    for (const auto& fault : {hot, motor_limit(5.21247, .24001, {9., 0., 0.}, 8., 20, .031, -9.),
                               motor_limit(-1.06, -5.2, {}, 8., 20, .031, 0.),
-                              motor_limit(invalid, .269851, {}, 8., 20, .024, 0.),
-                              motor_limit(1.01, .269851, {invalid, 0., 0.}, 8., 20, .031, 8.5),
-                              motor_limit(0., .269851, {}, 8., 20, invalid, 8.5),
-                              motor_limit(0., .269851, {}, 8., 20, .031, invalid)})
+                              motor_limit(invalid, .24001, {}, 8., 20, .024, 0.),
+                              motor_limit(1.01, .24001, {invalid, 0., 0.}, 8., 20, .031, 8.5),
+                              motor_limit(0., .24001, {}, 8., 20, invalid, 8.5),
+                              motor_limit(0., .24001, {}, 8., 20, .031, invalid)})
         if (fault.warnings || !fault.blocks_write(TCRG_DEVICE_WARN_MOTION, true)) return false;
     const auto fast = motor_limit(0., 0., {0., 0., -8.25}, 8., 20, .024, 0.);
     const auto fault = motor_limit(0., invalid, {9., 0., 0.}, 8., 65, .024, 0.);

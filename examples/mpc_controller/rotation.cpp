@@ -25,7 +25,7 @@ struct Options {
 constexpr auto usage =
     "用法  mpc_rotation (--simulate | --device) [--seconds 秒 | --continuous]\n"
     "                  [--pitch-hz 频率] [--pitch-amplitude 振幅]\n"
-    "大 yaw 正向 1 rad/s，小 yaw 取 remainder(-x, 1.2)，pitch 中心 -0.1363 rad。\n"
+    "大 yaw 正向 1 rad/s，小 yaw 取 remainder(-x, 1.2)，pitch 中心 -0.15 rad。\n"
     "默认旋转 10 s，可设 0.01 至 12 s，pitch 默认 0.5 Hz、0.20 rad。\n"
     "--device 会接管实机。--continuous 仅用于允许无限同向旋转的线缆配置。\n"
     "Ctrl+C 请求闭环回程和交还。紧急情况请使用现场急停。\n";
@@ -172,7 +172,7 @@ int main(int argc, char** argv) {
     Options opt;
     if (!parse_options(argc, argv, opt)) {
         std::fputs(usage, stderr);
-        std::fputs("请检查参数，pitch 振幅须在 (0, 0.2893] rad，峰值速度和加速度须在 1.8 rad/s、14 rad/s² 以内。\n", stderr);
+        std::fputs("请检查参数，pitch 振幅须在 (0, 0.39] rad，峰值速度和加速度须在 1.8 rad/s、14 rad/s² 以内。\n", stderr);
         return 2;
     }
     struct sigaction action{};

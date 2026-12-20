@@ -44,8 +44,8 @@ void check_motion_limits() {
         motor.velocity[3] = 8.;
         motor.head_pitch_rate = -8.;
         limits.check_motor(motor);
-        limits.check_pitch(.268, .268);
-        limits.check_pitch(-.4956, -.4956);
+        limits.check_pitch(.24, .24);
+        limits.check_pitch(-.54, -.54);
         limits.check_pitch(0., .075);
         check(!limits.flags, "恰好达到阈值触发告警");
         motor.velocity[3] = -8.1;
@@ -55,16 +55,16 @@ void check_motion_limits() {
         check(rejected([&] { limits.check_motor(motor); }) == !warn, "头部超速处理错误");
         check(rejected([&] { limits.check_speed(-9., TCRG_UI_LIMIT_JOINT_SPEED, "关节角速度超限"); }) == !warn,
               "关节超速处理错误");
-        check(rejected([&] { limits.check_pitch(.269, .23); }) == !warn, "头部行程处理错误");
+        check(rejected([&] { limits.check_pitch(.241, .23); }) == !warn, "头部行程处理错误");
         check(rejected([&] { limits.check_pitch(-.2, -.1); }) == !warn, "头部角差处理错误");
         check(limits.flags == (warn ? 31u : 0u), "多个告警未合并");
         motor.head_pitch_rate = 0.;
-        motor.angle[3] = .269851;
+        motor.angle[3] = .241;
         MotionLimits pitch(config, owned);
         check(rejected([&] { pitch.check_motor(motor); }) == !warn, "pitch 原始编码器上限处理错误");
         check(pitch.flags == (warn ? TCRG_UI_LIMIT_PITCH_ANGLE : 0), "pitch 原始编码器告警错误");
         motor.angle[2] = -1.053;
-        motor.angle[3] = -.496;
+        motor.angle[3] = -.541;
         motor.velocity[2] = 8.5;
         MotionLimits both(config, owned);
         check(rejected([&] { both.check_motor(motor); }) == !warn, "多轴同时越界处理错误");
@@ -80,7 +80,7 @@ void check_motion_limits() {
             TcrgMotorFeedback sample{};
             sample.angle[1] = .024;
             sample.angle[2] = -.972544014454;
-            sample.angle[3] = .267850697041;
+            sample.angle[3] = .239;
             sample.velocity[3] = 1.01878225803;
             sample.head_pitch_rate = 1.12403739508;
             last.check_motor(sample);
@@ -88,7 +88,7 @@ void check_motion_limits() {
             const unsigned head = TCRG_UI_LIMIT_HEAD_ANGLE | TCRG_UI_LIMIT_PITCH_OFFSET;
             check(last.flags == head, "头部姿态及角差告警与现场记录不符");
             // 检查首次越界发生在发送前复核的情况。终端报告的原始角度为 0.269851 rad。
-            const auto latest = tcrg::device::motor_limit(-.972544014454, .269851, {}, 8., 20, .024, 0.);
+            const auto latest = tcrg::device::motor_limit(-.972544014454, .241, {}, 8., 20, .024, 0.);
             check(!latest.blocks_write(TCRG_DEVICE_WARN_MOTION, owned), "发送前 pitch 越界引发交还");
             last.record_write(latest.warnings);
             check(last.flags == (head | TCRG_UI_LIMIT_WRITE_PITCH_ANGLE), "发送前 pitch 越界覆盖了头部告警");
@@ -175,7 +175,7 @@ void check_input() {
     buffer.submit(input, sampled);
     const auto across = buffer.sample({3.13, 0., 0.}, sampled, cursor)[1];
     check(std::abs(across[0]-3.13)<.03, "绕回方向错误");
-    const Axes lo{-std::acos(-1.), -.9822, -.4256}, hi{std::acos(-1.), .9346, .153};
+    const Axes lo{-std::acos(-1.), -.9822, -.54}, hi{std::acos(-1.), .9346, .24};
     buffer.clear();
     const auto stopped = manual_targets(across, {}, across, {}, lo.data(), hi.data());
     check(across[0] > hi[0] && stopped.front() == across && stopped.back() == across,
@@ -294,8 +294,8 @@ void check_overspeed_recovery(const Scene& scene, const ServoLimits& limits) {
             feedback.head_pitch_rate = point.velocity[2];
             MotionLimits motion(config, i > 0);
             motion.check_motor(feedback);
-            const bool lower = feedback.angle[3] < -.4956;
-            const bool upper = feedback.angle[3] > .268;
+            const bool lower = feedback.angle[3] < -.54;
+            const bool upper = feedback.angle[3] > .24;
             below += lower;
             above += upper;
             motion.check_pitch(point.angle[2], motor.calibrated_pitch);
@@ -308,7 +308,7 @@ void check_overspeed_recovery(const Scene& scene, const ServoLimits& limits) {
             for (double value : point.velocity) if (std::abs(value) > 8.)
                 expected |= TCRG_UI_LIMIT_MOTOR_SPEED | TCRG_UI_LIMIT_JOINT_SPEED;
             if (lower || upper) expected |= TCRG_UI_LIMIT_PITCH_ANGLE;
-            if (point.angle[2] < -.4956 || point.angle[2] > .268) expected |= TCRG_UI_LIMIT_HEAD_ANGLE;
+            if (point.angle[2] < -.54 || point.angle[2] > .24) expected |= TCRG_UI_LIMIT_HEAD_ANGLE;
             check(motion.flags == expected, "超限告警未随当前反馈更新");
             const auto review = tcrg::device::motor_limit(feedback.angle[2], feedback.angle[3], motor.velocity, 8., 20,
                                                           feedback.angle[1], feedback.velocity[1]);
@@ -347,7 +347,7 @@ void check_overspeed_recovery(const Scene& scene, const ServoLimits& limits) {
 }
 
 void check_control(const Scene& scene) {
-    const ServoLimits limits{{-3.1416, -.9822, -.4256}, {3.1416, .9346, .153}, {6.561, 2., 3.992}, .07};
+    const ServoLimits limits{{-3.1416, -.9822, -.54}, {3.1416, .9346, .24}, {6.561, 2., 3.992}, .07};
     check_overspeed_recovery(scene, limits);
     TcrgRollLockedState x{{-1.35, .01, -.26}, {0., 0., 0.}};
     Axes zero{}, applied{};
@@ -852,7 +852,7 @@ void check_control(const Scene& scene) {
             }
             check(std::abs(next_u[2]-tau[2])<=.300000001 && std::abs(next_u[2])<=limits.torque[2],
                   "俯仰阶跃力矩或变化率超限");
-            check(point.angle[2]>-.4956 && point.angle[2]<.223 && std::abs(point.velocity[2])<3.,
+            check(point.angle[2]>-.61 && point.angle[2]<.31 && std::abs(point.velocity[2])<3.,
                   "俯仰阶跃越过制动边界或超速");
             peak_speed = std::max(peak_speed, std::abs(point.velocity[2]));
             if (i>=350 && i<750) peak_amplitude = std::max(peak_amplitude,std::abs(point.angle[2]-x.angle[2]));

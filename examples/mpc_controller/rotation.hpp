@@ -13,7 +13,7 @@ using tcrg::control::kTick;
 
 inline constexpr double turn = 6.2831853071795864769;
 inline constexpr double point_dt = 2 * kTick;
-inline constexpr double pitch_low = -.4256, pitch_high = .1530;
+inline constexpr double pitch_low = -.54, pitch_high = .24;
 inline constexpr double pitch_center = (pitch_low + pitch_high) / 2;
 inline constexpr int approach_points = 150;
 

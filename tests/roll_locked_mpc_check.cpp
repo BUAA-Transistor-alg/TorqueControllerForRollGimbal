@@ -80,8 +80,8 @@ bool check_solver() {
     config.loss.torque_weights = Vector3::from(0.02, 0.02, 0.02);
     config.loss.torque_rate_weights = Vector3::from(1.5, 1.5, 1.5);
     config.loss.limit_weights = Vector3::from(0.0, 200.0, 200.0);
-    config.loss.limit_lower = Vector3::from(-1e9, -1.0522, -0.4956);
-    config.loss.limit_upper = Vector3::from(1e9, 1.0046, 0.2680);
+    config.loss.limit_lower = Vector3::from(-1e9, -1.0522, -0.54);
+    config.loss.limit_upper = Vector3::from(1e9, 1.0046, .24);
     config.loss.limit_margin = Vector3::from(0.07, 0.07, 0.07);
 
     mpc::RollLockedSolver solver(model, config);

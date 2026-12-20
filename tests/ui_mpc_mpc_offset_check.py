@@ -18,8 +18,8 @@ def main() -> None:
         "torque_weights": np.array([0.02, 0.02, 0.01]),
         "torque_rate_weights": np.array([1.2, 1.2, 1.5]),
         "limit_weights": np.array([0.0, 200.0, 200.0]),
-        "limit_lower": np.array([-np.pi, -1.0522, -0.4956]),
-        "limit_upper": np.array([np.pi, 1.0046, 0.2680]),
+        "limit_lower": np.array([-np.pi, -1.0522, -0.54]),
+        "limit_upper": np.array([np.pi, 1.0046, 0.24]),
         "limit_margin": np.full(3, 0.07),
     }
     limit = np.array([6.561, 2.0, 3.992])
